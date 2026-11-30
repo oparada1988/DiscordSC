@@ -1,3 +1,4 @@
+# IMPORTANT: DISCORDSC IS TO BE MIGRATED TO BALLISTA IN THE UPCOMING FUTURE
 # Discord Plugin for StreamController
 
 ![Discord Plugin Thumbnail](assets/thumbnail.png)
