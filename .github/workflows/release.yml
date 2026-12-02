@@ -1,0 +1,51 @@
+name: Build & Release Native Ballista Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Ballista plugin zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")"
+          fi
+          mkdir -p pkg/com_oparada_BallistaDiscord/bin/linux-x86_64 pkg/com_oparada_BallistaDiscord/assets
+          cp manifest.json LICENSE README.md pkg/com_oparada_BallistaDiscord/
+          cp target/release/ballista-discord pkg/com_oparada_BallistaDiscord/bin/linux-x86_64/ballista-discord
+          chmod +x pkg/com_oparada_BallistaDiscord/bin/linux-x86_64/ballista-discord
+          if compgen -G "assets/*.png" > /dev/null || compgen -G "assets/*.svg" > /dev/null; then
+            cp assets/*.png assets/*.svg pkg/com_oparada_BallistaDiscord/assets/ 2>/dev/null || true
+          fi
+          if [ -d "assets/animations" ] && compgen -G "assets/animations/*.gif" > /dev/null; then
+            mkdir -p pkg/com_oparada_BallistaDiscord/assets/animations
+            cp assets/animations/*.gif pkg/com_oparada_BallistaDiscord/assets/animations/
+          fi
+          (cd pkg && zip -r "../Ballista-Discord-v${VERSION}.zip" com_oparada_BallistaDiscord)
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Ballista-Discord-*.zip

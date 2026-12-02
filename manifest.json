@@ -1,21 +1,107 @@
 {
-    "version": "1.2.4",
-    "author": "oparada1988",
-    "thumbnail": "assets/thumbnail.png",
-    "id": "com_oparada_DiscordSC",
-    "name": "DiscordSC",
-    "descriptions": {
-        "en_US": "Control your Discord client's mute, deafen, notifications, server status, and input modes directly from your StreamController deck."
+  "id": "com_oparada_BallistaDiscord",
+  "name": "Discord",
+  "version": "1.2.4",
+  "author": "oparada1988",
+  "license": "GPL-3.0-or-later",
+  "runtime": "ballista",
+  "min_ballista_version": "0.1.0",
+  "repository": "https://github.com/oparada1988/DiscordSC",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/ballista-discord",
+    "linux-aarch64": "bin/linux-aarch64/ballista-discord"
+  },
+  "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Native Rust Discord control suite over local IPC with voice, call mixer dials, soundboard, channels, server status & notifications.",
+  "description": "A native Rust Discord integration built specifically for Ballista over local Discord IPC — zero Python or StreamController bridge required.\n\nIncludes all 10 Discord actions with crisp native icons, one-shot event-triggered animations (zero idle CPU/FPS), full 2-state per-key custom icon support, and enhanced Stream Deck + dials: Microphone Mute + Input Volume dial, Deafen + Output Volume dial, interactive Call Mixer with per-speaker volume, solid speaking indicators & touch-zones, Voice Channel carousel dial, Push to Talk, Input Mode toggle, Soundboard clips with custom emoji/Twemoji artwork, Text Channel quick switcher, Server Status with live member count & unread badges, and Notification Hub with cycling sender avatars and hold-to-clear progress ring.",
+  "tags": [
+    "Streaming",
+    "Communication",
+    "Discord",
+    "Audio",
+    "Native Rust"
+  ],
+  "surfaces": [
+    "keys",
+    "dials",
+    "touchscreen"
+  ],
+  "actions": [
+    {
+      "id": "com_oparada_BallistaDiscord::MuteAction",
+      "name": "Discord Mute",
+      "description": "Toggle microphone mute on keys or adjust Discord mic input volume & mute on Stream Deck + dials",
+      "icon": "audio-input-microphone-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Unmuted", "Muted"]
     },
-    "short-descriptions": {
-        "en_US": "Discord Integration for StreamController"
+    {
+      "id": "com_oparada_BallistaDiscord::DeafenAction",
+      "name": "Discord Deafen",
+      "description": "Toggle deafen on keys or adjust Discord voice output volume & deafen on Stream Deck + dials",
+      "icon": "audio-headphones-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Undeafened", "Deafened"]
     },
-    "tags": [
-        "Utility",
-        "Communication"
-    ],
-    "minimum-version": "1.0.0",
-    "app-version": "1.0.0",
-    "description": "Control your Discord client's mute, deafen, notifications, server status, and input modes directly from your StreamController deck.",
-    "short-description": "Discord Integration for StreamController"
+    {
+      "id": "com_oparada_BallistaDiscord::PushToTalkAction",
+      "name": "Push to Talk",
+      "description": "Hold key down to unmute microphone and transmit voice, releasing to mute again",
+      "icon": "microphone-sensitivity-high-symbolic",
+      "surfaces": ["keys"],
+      "states": ["Idle", "Talking"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::InputModeAction",
+      "name": "Discord Input Mode",
+      "description": "Switch Discord voice input setting between Voice Activity and Push to Talk",
+      "icon": "audio-card-symbolic",
+      "surfaces": ["keys"],
+      "states": ["Voice Activity", "Push to Talk"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::SoundboardAction",
+      "name": "Soundboard Sound",
+      "description": "Play a server soundboard clip in your active voice channel with custom emoji artwork",
+      "icon": "folder-music-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::VoiceChannelAction",
+      "name": "Voice Channel Switch",
+      "description": "Join or leave a pinned voice channel on keys, or scroll and join server voice channels on dials",
+      "icon": "call-start-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"],
+      "states": ["Idle", "Connected"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::TextChannelAction",
+      "name": "Text Channel Switch",
+      "description": "Jump directly to a pinned Discord text or announcement channel",
+      "icon": "chat-message-new-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::ServerStatusAction",
+      "name": "Server Status",
+      "description": "Displays live server icon, online member count badge, and unread message pill; press to open server",
+      "icon": "network-server-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::NotificationAction",
+      "name": "Discord Notifications",
+      "description": "Cycles unread DM & mention avatars with count badge; tap to open active DM or hold to clear all",
+      "icon": "alarm-symbolic",
+      "surfaces": ["keys"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::CallMixerAction",
+      "name": "Discord Call Mixer",
+      "description": "Mix individual voice call participant volume & mute with speaking ring, touch-zones, and speaker cycling",
+      "icon": "audio-headset-symbolic",
+      "surfaces": ["keys", "dials", "touchscreen"]
+    }
+  ]
 }

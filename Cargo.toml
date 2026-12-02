@@ -1,0 +1,29 @@
+[package]
+name = "ballista-discord"
+version = "1.2.4"
+edition = "2024"
+description = "Native Rust Discord plugin for Ballista with local Discord IPC, native key icons with one-shot animations, 2-state custom icons, and Stream Deck + dial controls"
+authors = ["oparada1988"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/oparada1988/DiscordSC"
+
+[[bin]]
+name = "ballista-discord"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "net", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tiny-skia = "0.11"
+resvg = { version = "0.45", default-features = false }
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+uuid = { version = "1.12", features = ["v4"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

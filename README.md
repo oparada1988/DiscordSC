@@ -1,81 +1,38 @@
-# IMPORTANT: DISCORDSC IS TO BE MIGRATED TO BALLISTA IN THE UPCOMING FUTURE
-# Discord Plugin for StreamController
+![Discord for Ballista](assets/thumbnail.png)
 
-![Discord Plugin Thumbnail](assets/thumbnail.png)
+# Discord for Ballista
 
-A native Discord integration for StreamController. This plugin communicates directly with the local Discord desktop application over IPC/RPC for real-time, bi-directional state synchronization.
+A native Rust Discord control suite built for **[Ballista](https://github.com/oparada1988/Ballista)** over local Discord IPC/RPC — zero Python or StreamController bridge required.
 
----
-
-## Disconnected State Behavior
-
-When the Discord desktop application is closed or disconnected, all plugin action keys automatically update to indicate offline status:
-
-<img src="assets/server_status_disconnected.png" width="64" alt="Disconnected State Example" />
-
-* Every action key displays a clear **`Disconnected`** label on its bottom line.
-* Channel actions (**Voice Channel** and **Text Channel**) automatically hide server name top labels while disconnected to maintain a clean visual layout.
-* Once the Discord desktop client is launched and connects, the `Disconnected` indicators clear automatically without requiring a StreamController restart.
+> **Branch Notice**: This `DiscordSC-Ballista` branch contains the native Rust Ballista plugin (`com_oparada_BallistaDiscord`). The legacy StreamController Python plugin remains untouched on the `main` branch.
 
 ---
 
-## Features & Actions
+## Highlights
 
-### Microphone & Audio Controls
-
-* **Mute Toggle**  
-  <img src="assets/unmute.png" width="48" alt="Mute Action" />  
-  Toggles your microphone mute state in Discord. The key icon dynamically updates between muted (`mute.png`) and unmuted (`unmute.png`) visual states.
-
-* **Deafen Toggle**  
-  <img src="assets/undeafen.png" width="48" alt="Deafen Action" />  
-  Toggles your deafen status in Discord. Deafening automatically mutes incoming audio as well as your microphone, mirroring native Discord client behavior.
-
-* **Push to Talk**  
-  <img src="assets/push_to_talk.png" width="48" alt="Push to Talk Action" />  
-  Holds your microphone unmuted while pressed. The key keeps your mic muted during idle state (`push_to_talk.png`) and switches to an active talking icon (`push_to_talk_talking.png`) while held down.
-
-* **Input Mode Toggle**  
-  <img src="assets/input_voice_activity.png" width="48" alt="Input Mode Action" />  
-  Switches Discord's input mode setting between Voice Activity (`input_voice_activity.png`) and Push-to-Talk mode (`input_push_to_talk.png`) without altering your microphone mute status.
-
-* **Soundboard Sound**  
-  <img src="assets/soundboard.png" width="48" alt="Soundboard Action" />  
-  Select a server and a Discord soundboard sound from action settings, then press the key to play it in your currently connected voice channel. If your Discord RPC build does not expose soundboard commands, the action will show an unsupported status.
+- **Native Rust Performance & Local IPC**: Connects directly to your local Discord desktop client (native Linux, Snap, Flatpak, plus Flatpak host bridge fallback) with automatic OAuth2 token refresh and optional one-time import of existing DiscordSC credentials.
+- **Bespoke Animated Key Icons (Event-Driven One-Shot Only)**: Bundles all 10 custom 30 FPS animated Discord action clips (`assets/animations/*.gif`) — mic slash sweep on Mute/Unmute, headset slash sweep on Deafen/Undeafen, Push-to-Talk pulse, Input Mode morph, Voice Channel join/leave waves, Soundboard airhorn blast, Text Channel `#` ping ripple, Notification ringing bell & dismiss sparkle, Server Status radar pulse, and Call Mixer waveform. Clips play **strictly once** on action or state change and immediately return to **0 FPS / 0 CPU idle** (never looping).
+- **2-State Custom Icon Support**: Stateful key actions (`Mute`, `Deafen`, `Push to Talk`, `Input Mode`, `Voice Channel`) declare 2 states so Ballista's Appearance panel lets you assign custom per-state icons cleanly.
+- **Stream Deck + Touch Strip Dials**:
+  - **Call Mixer Dial**: Transparent `200×100` glass card with circular participant avatar, solid green speaking ring / red muted ring, `0–200%` volume bar, interactive touch-zones (tap avatar to mute, tap bar to jump volume, tap right/swipe to cycle speakers), dial press to mute, and 0.55s dial hold to reset volume to `100%`.
+  - **Mic Input Volume Dial (`Discord Mute`)**: Rotate to adjust Discord mic input volume (`0–100%`), press/tap to toggle mute, tap bar to jump volume.
+  - **Voice Output Volume Dial (`Discord Deafen`)**: Rotate to adjust Discord voice output volume (`0–200%`), press/tap to toggle deafen, tap bar to jump volume.
+  - **Voice Channel Carousel Dial (`Voice Channel Switch`)**: Rotate to scroll voice channels in your chosen server, press/tap to join or leave.
 
 ---
 
-### Channels & Server Controls
+## Actions (10 Total)
 
-* **Voice Channel Switcher**  
-  <img src="assets/voice_channel.png" width="48" alt="Voice Channel Action" />  
-  Select a server and voice channel directly from the action settings. Pressing the key connects you to the voice channel, highlights green (`voice_channel_active.png`) while active, and disconnects when pressed again. Displays the server name as a top label when connected.
-
-* **Text Channel Quick Switcher**  
-  <img src="assets/text_channel.png" width="48" alt="Text Channel Action" />  
-  Select a server and text channel from settings. Pressing the key brings Discord to the foreground and opens that channel immediately. Displays the server name as a top label while online.
-
-* **Server Status**  
-  <img src="assets/server_status.png" width="48" alt="Server Status Action" />  
-  Displays the server icon and live online member count badge for your selected Discord server. Pressing the key opens Discord directly to that server.
-
----
-
-* **Discord Call Mixer (Dial & Touchscreen)**  
-  <img src="assets/action-call-mixer.png" width="48" alt="Call Mixer Action" />  
-  Individual participant volume and mute controller for voice and video calls on Stream Deck + dials and LCD touch strips.
-  * **Turn Dial**: Adjusts the selected participant's local volume up or down (configurable step size, default 5%, range 0%–200%).
-  * **Press Dial**: Toggles local mute for the selected participant.
-  * **Tap LCD**: Cycles to the next eligible speaker in the call with permission to speak (automatically filters out suppressed stage audience and bots).
-  * **LCD Strip Display**: Shows participant circular avatar (with green speaking glow or red muted ring), display name, counter `[ 2 / 5 ]`, and graphical volume bar.
-
----
-
-### Notifications & Messaging
-
-* **Notification Hub**  
-  <img src="assets/notification.png" width="48" alt="Notification Action" />  
-  Tracks unread Direct Messages and server mentions. Displays sender profile avatars along with a red notification count badge. Automatically cycles through pending notification avatars every 5 seconds. Tap the key to open Discord directly to the active DM and dismiss it, or **hold the key** to clear all notifications. Shows disconnected icon when Discord is closed.
+- **Discord Mute** *(Keys · Dials · Touchscreen)* — Toggle mic mute on keys; control Discord mic input volume + mute on dials.
+- **Discord Deafen** *(Keys · Dials · Touchscreen)* — Toggle deafen on keys; control Discord voice output volume + deafen on dials.
+- **Push to Talk** *(Keys)* — Hold key to unmute and speak; release to mute (configurable *Mute Mic on Connect* switch).
+- **Discord Input Mode** *(Keys)* — Toggle between Voice Activity and Push to Talk.
+- **Soundboard Sound** *(Keys)* — Play server or default Discord soundboard clips with custom emoji / Twemoji artwork and one-shot soundwave ripple.
+- **Voice Channel Switch** *(Keys · Dials · Touchscreen)* — Join or leave a pinned voice channel on keys, or scroll and join server voice channels on dials.
+- **Text Channel Switch** *(Keys)* — Jump straight to a pinned text or announcement channel.
+- **Server Status** *(Keys)* — Live server icon, online member count badge, and unread message pill; press to open server and clear unreads.
+- **Discord Notifications** *(Keys)* — Cycling unread DM/mention sender avatars (5s) with red unread capsule; tap to open active DM or hold `0.55s` (with live progress ring) to clear all.
+- **Discord Call Mixer** *(Keys · Dials · Touchscreen)* — Per-participant call volume & mute mixer with speaker cycling, bot filtering, and optional server/channel pinning.
 
 ---
 
@@ -84,45 +41,23 @@ When the Discord desktop application is closed or disconnected, all plugin actio
 ### 1. Create a Discord Developer Application
 
 1. Open the [Discord Developer Portal](https://discord.com/developers/applications).
-2. Click **New Application** and enter a name (e.g., `StreamController`).
-3. Navigate to the **OAuth2** tab.
-4. Under **Redirects**, click **Add Redirect** and enter `http://localhost:9000`.
-5. Click **Save Changes**.
+2. Click **New Application** and give it a name (e.g., `Ballista Discord`).
+3. Open the **OAuth2** tab, add Redirect URI `http://localhost:9000`, and click **Save Changes**.
 
-### 2. Configure Plugin Settings
+### 2. Configure in Ballista
 
-1. Open StreamController settings and select **Discord Plugin**.
-2. Copy the **Client ID** from your application's **General Information** page and paste it into the plugin settings.
-3. Reset and copy the **Client Secret** from the **OAuth2** page and paste it into the plugin settings.
-4. Ensure the **Redirect URI** is set to `http://localhost:9000`.
-5. Click **Save**.
-
-### 3. Authorize the Plugin
-
-1. Ensure your Discord desktop client is open and running.
-2. Click **Authorize** in the StreamController Discord plugin settings page.
-3. Click **Authorize** in the Discord desktop prompt to grant local IPC permissions.
-4. The button in StreamController settings will switch to **Re-Authorize** upon successful pairing.
+1. Open **Ballista → Plugin Settings → Discord**.
+2. Paste your **Client ID** (from **General Information**) and **Client Secret** (from **OAuth2**).
+3. Confirm **Redirect URI** is `http://localhost:9000` and click **Save & Reconnect**.
+4. Ensure the Discord desktop client is running, then click **Authorize** and approve the prompt in Discord.
 
 ---
 
-## Troubleshooting & Sandbox Support
+## Building & Packaging
 
-* **Disconnected Status on Keys**:  
-  Ensure Discord is running. If StreamController is running inside a Flatpak container, grant IPC socket permissions using:
-  ```bash
-  flatpak override --filesystem=xdg-run/discord-ipc-* com.core447.StreamController
-  ```
-  Alternatively, you can grant the same permission graphically using **Flatseal**:
-  1. Install [Flatseal](https://flathub.org/apps/com.github.tchx84.Flatseal) from Flathub if you haven't already.
-  2. Open Flatseal and select **StreamController** (`com.core447.StreamController`) from the application list.
-  3. Scroll to the **Filesystem** section under **Other files**.
-  4. Click the **+** button and enter `xdg-run/discord-ipc-*`.
-  5. Restart StreamController for the permission to take effect.
+```bash
+chmod +x build-package.sh
+./build-package.sh
+```
 
-* **Authentication Failures**:  
-  Confirm that your Client ID, Client Secret, and Redirect URI in StreamController settings match your Discord Developer Portal application settings exactly.
-
----
-
-Notice: Plugin was written/updated with assistance of Google Antigravity
+Generates the release package at `dist/Ballista-Discord-v<version>-linux-<arch>.zip`.
