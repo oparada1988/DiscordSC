@@ -1,7 +1,7 @@
 {
   "id": "com_oparada_BallistaDiscord",
   "name": "Discord",
-  "version": "1.2.4",
+  "version": "2.0.0",
   "author": "oparada1988",
   "license": "GPL-3.0-or-later",
   "runtime": "ballista",
