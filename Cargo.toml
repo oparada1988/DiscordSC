@@ -1,6 +1,6 @@
 [package]
 name = "ballista-discord"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "Native Rust Discord plugin for Ballista with local Discord IPC, native key icons with one-shot animations, 2-state custom icons, and Stream Deck + dial controls"
 authors = ["oparada1988"]

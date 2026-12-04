@@ -740,7 +740,22 @@ impl PluginState {
         if is_dial_slot(slot) {
             return None;
         }
-        let on = match action_stem(&inst.action_id) {
+        let stem = action_stem(&inst.action_id);
+        let is_two_state = matches!(
+            stem,
+            "MuteAction"
+                | "DeafenAction"
+                | "PushToTalkAction"
+                | "InputModeAction"
+                | "VoiceChannelAction"
+        );
+        if !is_two_state {
+            return None;
+        }
+        if !st.is_online() {
+            return Some(0);
+        }
+        let on = match stem {
             "MuteAction" => st.mute,
             "DeafenAction" => st.deaf,
             "PushToTalkAction" => inst.ptt_talking,
@@ -749,70 +764,28 @@ impl PluginState {
                 let target_cid = inst.get_str("channel_id", "");
                 !target_cid.is_empty() && st.active_voice_channel_id.as_deref() == Some(target_cid.as_str())
             }
-            _ => return None,
+            _ => false,
         };
         Some(if on { 1 } else { 0 })
     }
 
-    fn render_state_preview_pixmap(&self, inst: &SlotInstance, state_idx: usize) -> Pixmap {
+    fn render_state_preview_pixmap(&self, inst: &SlotInstance, st: &DiscordState, state_idx: usize) -> Pixmap {
         let on = state_idx == 1;
-        match action_stem(&inst.action_id) {
-            "MuteAction" => render_animated_or_static_key(
-                &self.assets,
-                if on { "mute.png" } else { "unmute.png" },
-                Some((AnimClip::Mute, if on { 40 } else { 0 })),
-                None,
-                None,
-                None,
-                0.0,
-            ),
-            "DeafenAction" => render_animated_or_static_key(
-                &self.assets,
-                if on { "deafen.png" } else { "undeafen.png" },
-                Some((AnimClip::Deafen, if on { 40 } else { 0 })),
-                None,
-                None,
-                None,
-                0.0,
-            ),
-            "PushToTalkAction" => render_animated_or_static_key(
-                &self.assets,
-                if on { "push_to_talk_talking.png" } else { "push_to_talk.png" },
-                Some((AnimClip::PushToTalk, if on { 33 } else { 0 })),
-                None,
-                None,
-                None,
-                0.0,
-            ),
-            "InputModeAction" => render_animated_or_static_key(
-                &self.assets,
-                if on { "input_push_to_talk.png" } else { "input_voice_activity.png" },
-                Some((AnimClip::InputMode, if on { 42 } else { 0 })),
-                None,
-                None,
-                None,
-                0.0,
-            ),
-            "VoiceChannelAction" => {
-                let gid = inst.get_str("guild_id", "");
-                let use_icon = inst.get_bool("use_server_icon", false);
-                let custom = if !on && use_icon && !gid.is_empty() {
-                    self.discord.cached_guild_icon_path(&gid)
-                } else {
-                    None
-                };
-                render_animated_or_static_key(
-                    &self.assets,
-                    if on { "voice_channel_active.png" } else { "voice_channel.png" },
-                    if on { None } else { Some((AnimClip::VoiceChannel, 0)) },
-                    custom.as_deref(),
-                    None,
-                    None,
-                    0.0,
-                )
+        let custom = if st.is_online()
+            && action_stem(&inst.action_id) == "VoiceChannelAction"
+            && !on
+            && inst.get_bool("use_server_icon", false)
+        {
+            let gid = inst.get_str("guild_id", "");
+            if !gid.is_empty() {
+                self.discord.cached_guild_icon_path(&gid)
+            } else {
+                None
             }
-            _ => Pixmap::new(144, 144).unwrap(),
-        }
+        } else {
+            None
+        };
+        render_two_state_preview_pixmap(&self.assets, &inst.action_id, st, state_idx, custom.as_deref())
     }
 
     /// Computes desired `(top_label, bottom_label, bottom_font_size)` for LCD keys.
@@ -903,14 +876,13 @@ impl PluginState {
                     (gname, cname, Some(12))
                 }
             }
-            "ServerStatusAction" | "NotificationAction" => {
+            "ServerStatusAction" | "NotificationAction" | "CallMixerAction" => {
                 if !online {
                     (String::new(), "Disconnected".into(), Some(12))
                 } else {
                     (String::new(), String::new(), None)
                 }
             }
-            "CallMixerAction" => (String::new(), String::new(), None),
             _ => (String::new(), String::new(), None),
         }
     }
@@ -1348,7 +1320,7 @@ impl PluginState {
                 // Populate BOTH State 0 and State 1 default previews so Ballista's Appearance panel
                 // shows accurate defaults while skipping any state with a user custom icon.
                 for st_idx in 0..=1 {
-                    let preview_pm = self.render_state_preview_pixmap(&inst, st_idx);
+                    let preview_pm = self.render_state_preview_pixmap(&inst, &st, st_idx);
                     if let Some(path) =
                         write_png_atomic(&self.cache_dir, &format!("discord_{slot}_s{st_idx}"), &preview_pm)
                     {
@@ -2318,6 +2290,100 @@ fn build_guild_dropdown(
     (opts, sel)
 }
 
+fn render_two_state_preview_pixmap(
+    bank: &AssetBank,
+    action_id: &str,
+    st: &DiscordState,
+    state_idx: usize,
+    custom_guild_icon: Option<&Path>,
+) -> Pixmap {
+    let online = st.is_online();
+    let on = state_idx == 1;
+    match action_stem(action_id) {
+        "MuteAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "mute_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "mute.png" } else { "unmute.png" },
+                    Some((AnimClip::Mute, if on { 40 } else { 0 })),
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        "DeafenAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "deafen_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "deafen.png" } else { "undeafen.png" },
+                    Some((AnimClip::Deafen, if on { 40 } else { 0 })),
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        "PushToTalkAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "push_to_talk_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "push_to_talk_talking.png" } else { "push_to_talk.png" },
+                    Some((AnimClip::PushToTalk, if on { 33 } else { 0 })),
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        "InputModeAction" => {
+            if !online {
+                let file = if st.input_mode == "VOICE_ACTIVITY" {
+                    "input_voice_activity_disconnected.png"
+                } else {
+                    "input_push_to_talk_disconnected.png"
+                };
+                render_animated_or_static_key(bank, file, None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "input_push_to_talk.png" } else { "input_voice_activity.png" },
+                    Some((AnimClip::InputMode, if on { 42 } else { 0 })),
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        "VoiceChannelAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "voice_channel_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "voice_channel_active.png" } else { "voice_channel.png" },
+                    if on { None } else { Some((AnimClip::VoiceChannel, 0)) },
+                    if on { None } else { custom_guild_icon },
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        _ => Pixmap::new(144, 144).unwrap(),
+    }
+}
+
 fn resolve_guild_selection(st: &DiscordState, sel: usize) -> (String, String) {
     if sel == 0 {
         return (String::new(), String::new());
@@ -2377,6 +2443,13 @@ async fn main() {
                             let instances: Vec<SlotInstance> = st.slots.values().cloned().collect();
                             for inst in &instances {
                                 st.hydrate_slot_resources(inst);
+                            }
+                        } else {
+                            for inst in st.slots.values_mut() {
+                                inst.clip = None;
+                                inst.ptt_talking = false;
+                                inst.key_down_at = None;
+                                inst.hold_triggered = false;
                             }
                         }
                         st.render_all_slots(&em_n, true);
@@ -3029,6 +3102,63 @@ mod tests {
             let decoded = image::load_from_memory(&png).expect("decode dial png").to_rgba8();
             assert_eq!(decoded.get_pixel(0, 0).0[3], 0, "Dial {i} PNG must preserve corner transparency");
         }
+    }
+
+    #[test]
+    fn two_state_previews_render_disconnected_assets_when_offline_and_active_when_online() {
+        let bank = AssetBank::new(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        let offline = DiscordState::default();
+        assert!(!offline.is_online());
+
+        let mut online = DiscordState::default();
+        online.connected = true;
+        online.authenticated = true;
+        assert!(online.is_online());
+
+        let cases = [
+            ("com_oparada_BallistaDiscord::MuteAction", "mute_disconnected.png"),
+            ("com_oparada_BallistaDiscord::DeafenAction", "deafen_disconnected.png"),
+            ("com_oparada_BallistaDiscord::PushToTalkAction", "push_to_talk_disconnected.png"),
+            ("com_oparada_BallistaDiscord::InputModeAction", "input_voice_activity_disconnected.png"),
+            ("com_oparada_BallistaDiscord::VoiceChannelAction", "voice_channel_disconnected.png"),
+        ];
+
+        for (action_id, expected_disconnected) in cases {
+            let expected_pm = bank
+                .load_named_scaled(expected_disconnected, 144, 144)
+                .unwrap_or_else(|| panic!("missing disconnected asset {expected_disconnected}"));
+
+            for st_idx in 0..=1 {
+                let off_pm = render_two_state_preview_pixmap(&bank, action_id, &offline, st_idx, None);
+                assert_eq!(
+                    off_pm.data(),
+                    expected_pm.data(),
+                    "{action_id} state {st_idx} offline preview must match {expected_disconnected}"
+                );
+
+                let on_pm = render_two_state_preview_pixmap(&bank, action_id, &online, st_idx, None);
+                assert_ne!(
+                    on_pm.data(),
+                    expected_pm.data(),
+                    "{action_id} state {st_idx} online preview must switch back to connected icon"
+                );
+            }
+        }
+
+        // InputModeAction offline preview also respects PUSH_TO_TALK mode
+        let mut offline_ptt = DiscordState::default();
+        offline_ptt.input_mode = "PUSH_TO_TALK".into();
+        let expected_ptt_disc = bank
+            .load_named_scaled("input_push_to_talk_disconnected.png", 144, 144)
+            .expect("missing input_push_to_talk_disconnected.png");
+        let got_ptt_disc = render_two_state_preview_pixmap(
+            &bank,
+            "com_oparada_BallistaDiscord::InputModeAction",
+            &offline_ptt,
+            0,
+            None,
+        );
+        assert_eq!(got_ptt_disc.data(), expected_ptt_disc.data());
     }
 
     #[test]
