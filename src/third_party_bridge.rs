@@ -133,8 +133,13 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   const wp = createWebpackHelper();
   let FluxDispatcher = null;
   let MediaEngineStore = null;
+  let ApplicationStreamingStore = null;
   let ToggleSelfMuteMod = null;
   let ToggleSelfDeafMod = null;
+  let SetVideoMod = null;
+  let StopStreamMod = null;
+  let StreamKeyMod = null;
+  let OpenGoLiveMod = null;
   let SetModeMod = null;
   let SetInputVolMod = null;
   let SetOutputVolMod = null;
@@ -149,6 +154,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   let GuildMemberStore = null;
   let SpeakingStore = null;
   let ReadStateStore = null;
+  let UserGuildSettingsStore = null;
   let SoundboardStore = null;
   let SoundboardActions = null;
   let VoiceChannelMod = null;
@@ -159,8 +165,13 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   function resolveModules(forceRescan) {
     if (!FluxDispatcher) FluxDispatcher = wp.common.FluxDispatcher || wp.findByProps(["dispatch", "subscribe"], forceRescan);
     if (!MediaEngineStore) MediaEngineStore = wp.findStore("MediaEngineStore", forceRescan) || wp.findByProps(["isSelfMute", "isSelfDeaf"], forceRescan);
+    if (!ApplicationStreamingStore) ApplicationStreamingStore = wp.findStore("ApplicationStreamingStore", forceRescan) || wp.findByProps(["getCurrentUserActiveStream"], forceRescan);
     if (!ToggleSelfMuteMod) ToggleSelfMuteMod = wp.findByProps(["toggleSelfMute"], forceRescan);
     if (!ToggleSelfDeafMod) ToggleSelfDeafMod = wp.findByProps(["toggleSelfDeaf"], forceRescan);
+    if (!SetVideoMod) SetVideoMod = wp.findByProps(["setVideoEnabled"], forceRescan);
+    if (!StopStreamMod) StopStreamMod = wp.findByProps(["stopStream"], forceRescan);
+    if (!StreamKeyMod) StreamKeyMod = wp.findByProps(["encodeStreamKey"], forceRescan);
+    if (!OpenGoLiveMod) OpenGoLiveMod = wp.findByProps(["openGoLiveModal"], forceRescan);
     if (!SetModeMod) SetModeMod = wp.findByProps(["setMode", "setInputVolume"], forceRescan) || wp.findByProps(["setMode"], forceRescan);
     if (!SetInputVolMod) SetInputVolMod = wp.findByProps(["setInputVolume"], forceRescan);
     if (!SetOutputVolMod) SetOutputVolMod = wp.findByProps(["setOutputVolume"], forceRescan);
@@ -175,6 +186,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     if (!GuildMemberStore) GuildMemberStore = wp.common.GuildMemberStore || wp.findStore("GuildMemberStore", forceRescan) || wp.findByProps(["getNick"], forceRescan);
     if (!SpeakingStore) SpeakingStore = wp.findStore("SpeakingStore", forceRescan) || wp.findByProps(["isSpeaking"], forceRescan);
     if (!ReadStateStore) ReadStateStore = wp.findStore("ReadStateStore", forceRescan) || wp.findByProps(["getMentionCount", "hasUnread"], forceRescan);
+    if (!UserGuildSettingsStore) UserGuildSettingsStore = wp.findStore("UserGuildSettingsStore", forceRescan) || wp.findByProps(["isMuted", "isChannelMuted"], forceRescan);
     if (!SoundboardStore) SoundboardStore = wp.findStore("SoundboardStore", forceRescan) || wp.findByProps(["getSoundsForGuild"], forceRescan);
     if (!SoundboardActions) SoundboardActions = wp.findByProps(["maybeFetchSoundboardSounds"], forceRescan) || wp.findByProps(["playSound"], forceRescan);
     if (!VoiceChannelMod) VoiceChannelMod = wp.findByProps(["selectVoiceChannel"], forceRescan);
@@ -195,6 +207,83 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     };
   }
 
+  function getMyVoiceState() {
+    try {
+      const meId = String(UserStore?.getCurrentUser?.()?.id || "");
+      const vcId = SelectedChannelStore?.getVoiceChannelId?.() || null;
+      if (!meId || !vcId) return null;
+      if (typeof VoiceStateStore?.getVoiceStateForUser === "function") {
+        const direct = VoiceStateStore.getVoiceStateForUser(meId);
+        if (direct) return direct;
+      }
+      const states = VoiceStateStore?.getVoiceStatesForChannel?.(vcId) || {};
+      const list = Array.isArray(states) ? states : Object.values(states);
+      for (const vs of list) {
+        if (String(vs?.userId || vs?.user_id || "") === meId) return vs;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function buildMediaStreamState() {
+    let vcId = null;
+    try { vcId = SelectedChannelStore?.getVoiceChannelId?.() || null; } catch (_) {}
+    if (!vcId) return { video_enabled: false, screen_sharing: false };
+    const myVs = getMyVoiceState();
+    let video_enabled = false;
+    let screen_sharing = false;
+    try {
+      video_enabled = Boolean(MediaEngineStore?.isVideoEnabled?.() || myVs?.selfVideo);
+    } catch (_) {
+      video_enabled = Boolean(myVs?.selfVideo);
+    }
+    try {
+      screen_sharing = Boolean(ApplicationStreamingStore?.getCurrentUserActiveStream?.() || myVs?.selfStream);
+    } catch (_) {
+      screen_sharing = Boolean(myVs?.selfStream);
+    }
+    return { video_enabled, screen_sharing };
+  }
+
+  function encodeActiveStreamKey(stream) {
+    if (!stream) return null;
+    try {
+      if (typeof StreamKeyMod?.encodeStreamKey === "function") {
+        const k = StreamKeyMod.encodeStreamKey(stream);
+        if (k) return String(k);
+      }
+    } catch (_) {}
+    const cid = stream.channelId || stream.channel_id;
+    const oid = stream.ownerId || stream.owner_id || UserStore?.getCurrentUser?.()?.id;
+    const gid = stream.guildId || stream.guild_id;
+    if (!cid || !oid) return null;
+    return gid ? `guild:${gid}:${cid}:${oid}` : `call:${cid}:${oid}`;
+  }
+
+  function clickVoicePanelButton(labelNeedles, fallbackIndex) {
+    try {
+      const buttons = Array.from(document.querySelectorAll("button[aria-label]"));
+      for (const btn of buttons) {
+        const lbl = String(btn.getAttribute("aria-label") || "").toLowerCase();
+        if (labelNeedles.some((needle) => lbl.includes(needle))) {
+          btn.click();
+          return lbl;
+        }
+      }
+      if (typeof fallbackIndex === "number") {
+        const actionBars = Array.from(document.querySelectorAll('[class*="actionButtons_"]'));
+        for (const bar of actionBars) {
+          const btns = Array.from(bar.querySelectorAll("button"));
+          if (btns.length >= 2 && btns[fallbackIndex]) {
+            btns[fallbackIndex].click();
+            return `actionButtons[${fallbackIndex}]`;
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   function buildVoiceSettings() {
     const mute = Boolean(MediaEngineStore?.isSelfMute?.());
     const deaf = Boolean(MediaEngineStore?.isSelfDeaf?.());
@@ -213,7 +302,16 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       const ov = Number(MediaEngineStore?.getOutputVolume?.());
       if (Number.isFinite(ov)) output_volume = Math.max(0, Math.min(200, ov));
     } catch (_) {}
-    return { mute, deaf, input_mode, input_volume, output_volume };
+    const media = buildMediaStreamState();
+    return {
+      mute,
+      deaf,
+      video_enabled: media.video_enabled,
+      screen_sharing: media.screen_sharing,
+      input_mode,
+      input_volume,
+      output_volume,
+    };
   }
 
   function buildGuilds() {
@@ -369,6 +467,71 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     return { unreads, online };
   }
 
+  function isChannelMutedForNotifications(ch) {
+    if (!ch || !ch.id) return false;
+    try {
+      const cid = String(ch.id);
+      const gid = ch.guild_id ? String(ch.guild_id) : null;
+      if (gid && UserGuildSettingsStore?.isMuted?.(gid)) return true;
+      if (UserGuildSettingsStore?.isChannelMuted?.(gid, cid)) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  function buildActiveUnreadNotificationChannels() {
+    if (!ReadStateStore) return null;
+    const active = new Set();
+    try {
+      const states = typeof ReadStateStore.getAllReadStates === "function"
+        ? ReadStateStore.getAllReadStates()
+        : null;
+      if (Array.isArray(states)) {
+        for (const rs of states) {
+          const cid = String(rs?.channelId || rs?.id || "");
+          if (!cid) continue;
+          const ch = ChannelStore?.getChannel?.(cid);
+          if (isChannelMutedForNotifications(ch)) continue;
+          const mentions = Number(ReadStateStore.getMentionCount?.(cid) || 0);
+          const isDm = Boolean(ch && (ch.type === 1 || ch.type === 3));
+          const dmUnread = isDm && Boolean(ReadStateStore.hasUnread?.(cid));
+          if (mentions > 0 || dmUnread) {
+            active.add(cid);
+          }
+        }
+        return Array.from(active);
+      }
+      // Fallback if getAllReadStates is absent: scan private DM channels + guild channels
+      const dms = ChannelStore?.getMutablePrivateChannels?.() || {};
+      for (const ch of Object.values(dms)) {
+        if (!ch || !ch.id) continue;
+        const cid = String(ch.id);
+        if (isChannelMutedForNotifications(ch)) continue;
+        if (Number(ReadStateStore.getMentionCount?.(cid) || 0) > 0 || ReadStateStore.hasUnread?.(cid)) {
+          active.add(cid);
+        }
+      }
+      for (const g of buildGuilds()) {
+        if (UserGuildSettingsStore?.isMuted?.(g.id)) continue;
+        for (const ch of buildChannelsForGuild(g.id)) {
+          if (UserGuildSettingsStore?.isChannelMuted?.(g.id, ch.id)) continue;
+          if (Number(ReadStateStore.getMentionCount?.(ch.id) || 0) > 0) {
+            active.add(ch.id);
+          }
+        }
+      }
+      return Array.from(active);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function emitUnreadSync() {
+    const unreadIds = buildActiveUnreadNotificationChannels();
+    if (Array.isArray(unreadIds)) {
+      emit({ type: "notifications_sync", unread_channel_ids: unreadIds });
+    }
+  }
+
   function emitSnapshot() {
     resolveModules(false);
     const me = buildUser(UserStore?.getCurrentUser?.());
@@ -382,9 +545,10 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       if (st.unreads > 0) server_unreads[g.id] = st.unreads;
       if (st.online > 0) server_online[g.id] = st.online;
     }
+    const unread_channel_ids = buildActiveUnreadNotificationChannels();
     emitLog(
       "info",
-      `snapshot vencord=${wp.isVencord} user=${me.username || "none"} guilds=${guilds.length} mods={disp:${Boolean(FluxDispatcher)},media:${Boolean(MediaEngineStore)},mute:${Boolean(ToggleSelfMuteMod)},deaf:${Boolean(ToggleSelfDeafMod)},inVol:${Boolean(SetInputVolMod)},outVol:${Boolean(SetOutputVolMod)},vc:${Boolean(VoiceChannelMod)},nav:${Boolean(NavigationRouter)},rest:${Boolean(RestAPI)}}`
+      `snapshot vencord=${wp.isVencord} user=${me.username || "none"} guilds=${guilds.length} mods={disp:${Boolean(FluxDispatcher)},media:${Boolean(MediaEngineStore)},streamStore:${Boolean(ApplicationStreamingStore)},mute:${Boolean(ToggleSelfMuteMod)},deaf:${Boolean(ToggleSelfDeafMod)},video:${Boolean(SetVideoMod)},stopStream:${Boolean(StopStreamMod)},goLive:${Boolean(OpenGoLiveMod)},inVol:${Boolean(SetInputVolMod)},outVol:${Boolean(SetOutputVolMod)},vc:${Boolean(VoiceChannelMod)},nav:${Boolean(NavigationRouter)},rest:${Boolean(RestAPI)}}`
     );
     emit({
       type: "state_snapshot",
@@ -396,6 +560,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       speaking_users: active_voice.speaking_users,
       server_unreads,
       server_online,
+      unread_channel_ids,
     });
   }
 
@@ -403,7 +568,8 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   const onVoiceChange = () => emit({ type: "voice_settings", ...buildVoiceSettings() });
   const onVoiceChannelChange = () => {
     const av = buildActiveVoice();
-    emit({ type: "voice_channel", ...av });
+    const media = buildMediaStreamState();
+    emit({ type: "voice_channel", ...av, ...media });
   };
   const onSpeaking = (ev) => {
     const uid = String(ev?.userId || "");
@@ -413,35 +579,91 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   };
   const onMessageCreate = (ev) => {
     try {
+      if (ev?.optimistic) return;
       const msg = ev?.message;
-      if (!msg || !msg.author) return;
+      if (!msg || !msg.author || !msg.author.id) return;
       const meId = String(UserStore?.getCurrentUser?.()?.id || "");
-      if (String(msg.author.id) === meId) return;
-      const ch = ChannelStore?.getChannel?.(msg.channel_id);
-      const isDm = ch && (ch.type === 1 || ch.type === 3);
-      const mentioned = Boolean(
-        msg.mention_everyone ||
-        (Array.isArray(msg.mentions) && msg.mentions.some((m) => String(m.id) === meId))
+      if (!meId || String(msg.author.id) === meId) return;
+      const cid = String(msg.channel_id || "");
+      if (!cid) return;
+      const ch = ChannelStore?.getChannel?.(cid);
+      const gid = ch?.guild_id ? String(ch.guild_id) : null;
+
+      // Always keep server unread stats fresh
+      if (gid) {
+        const st = buildGuildStats(gid);
+        emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+      }
+
+      // Skip if user is actively viewing this channel in a focused window
+      const curCid = String(SelectedChannelStore?.getChannelId?.() || "");
+      if (curCid === cid && typeof document !== "undefined" && document.hasFocus?.()) {
+        return;
+      }
+
+      // Skip muted servers and muted channels (prevents false positives from muted guilds!)
+      if (isChannelMutedForNotifications(ch)) return;
+
+      const isDm = Boolean(ch && (ch.type === 1 || ch.type === 3));
+      const directMention = Array.isArray(msg.mentions) && msg.mentions.some((m) => String(m?.id) === meId);
+      const everyoneMention = Boolean(
+        msg.mention_everyone &&
+        !(gid && UserGuildSettingsStore?.isSuppressEveryoneEnabled?.(gid))
       );
-      if (isDm || mentioned) {
+      let roleMention = false;
+      if (
+        gid &&
+        Array.isArray(msg.mention_roles) &&
+        msg.mention_roles.length > 0 &&
+        !UserGuildSettingsStore?.isSuppressRolesEnabled?.(gid)
+      ) {
+        try {
+          const member = GuildMemberStore?.getMember?.(gid, meId);
+          const myRoles = Array.isArray(member?.roles) ? member.roles.map(String) : [];
+          roleMention = msg.mention_roles.some((rid) => myRoles.includes(String(rid)));
+        } catch (_) {}
+      }
+
+      if (isDm || directMention || everyoneMention || roleMention) {
         const av = msg.author.avatar
           ? `https://cdn.discordapp.com/avatars/${msg.author.id}/${msg.author.avatar}.png?size=128`
           : null;
         emit({
           type: "notification",
           author_id: String(msg.author.id),
-          channel_id: String(msg.channel_id || ""),
+          channel_id: cid,
+          guild_id: gid,
           username: String(msg.author.global_name || msg.author.globalName || msg.author.username || "User"),
           avatar_hash: msg.author.avatar ? String(msg.author.avatar) : null,
           icon_url: av,
-          guild_id: ch?.guild_id ? String(ch.guild_id) : null,
         });
       }
-      if (ch?.guild_id) {
-        const gid = String(ch.guild_id);
-        const st = buildGuildStats(gid);
-        emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+    } catch (_) {}
+  };
+  const onChannelCleared = (ev) => {
+    try {
+      const cid = String(ev?.channelId || ev?.channel_id || ev?.channel?.id || "");
+      if (cid) {
+        emit({ type: "notifications_clear_channel", channel_id: cid });
+        const ch = ChannelStore?.getChannel?.(cid);
+        if (ch?.guild_id) {
+          const gid = String(ch.guild_id);
+          const st = buildGuildStats(gid);
+          emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+        }
       }
+      setTimeout(emitUnreadSync, 180);
+    } catch (_) {}
+  };
+  const onBulkReadOrDelete = () => {
+    try {
+      setTimeout(() => {
+        emitUnreadSync();
+        for (const g of buildGuilds()) {
+          const st = buildGuildStats(g.id);
+          emit({ type: "server_stats", guild_id: g.id, unreads: st.unreads, online: st.online });
+        }
+      }, 200);
     } catch (_) {}
   };
   const onGuildListChange = () => emit({ type: "guilds", guilds: buildGuilds() });
@@ -456,12 +678,27 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       ["AUDIO_SET_INPUT_VOLUME", onVoiceChange],
       ["AUDIO_SET_OUTPUT_VOLUME", onVoiceChange],
       ["MEDIA_ENGINE_SET_AUDIO_ENABLED", onVoiceChange],
+      ["MEDIA_ENGINE_SET_VIDEO_ENABLED", onVoiceChange],
+      ["STREAM_START", onVoiceChange],
+      ["STREAM_STOP", onVoiceChange],
+      ["STREAM_CREATE", onVoiceChange],
+      ["STREAM_DELETE", onVoiceChange],
+      ["STREAM_CLOSE", onVoiceChange],
       ["VOICE_STATE_UPDATES", onVoiceChannelChange],
       ["VOICE_CHANNEL_SELECT", onVoiceChannelChange],
       ["AUDIO_SET_LOCAL_VOLUME", onVoiceChannelChange],
       ["AUDIO_TOGGLE_LOCAL_MUTE", onVoiceChannelChange],
       ["SPEAKING", onSpeaking],
       ["MESSAGE_CREATE", onMessageCreate],
+      ["CHANNEL_ACK", onChannelCleared],
+      ["MESSAGE_ACK", onChannelCleared],
+      ["CHANNEL_SELECT", onChannelCleared],
+      ["CHANNEL_DELETE", onChannelCleared],
+      ["BULK_ACK", onBulkReadOrDelete],
+      ["MESSAGE_DELETE", onBulkReadOrDelete],
+      ["MESSAGE_DELETE_BULK", onBulkReadOrDelete],
+      ["USER_GUILD_SETTINGS_UPDATE", onBulkReadOrDelete],
+      ["WINDOW_FOCUS", onBulkReadOrDelete],
       ["GUILD_CREATE", onGuildListChange],
       ["GUILD_DELETE", onGuildListChange],
     ];
@@ -478,7 +715,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   window.__ballistaDiscordCmd = function(cmd) {
     try {
       if (!cmd || typeof cmd !== "object") return;
-      if (!ToggleSelfMuteMod || !VoiceChannelMod || !FluxDispatcher || !MediaEngineStore) {
+      if (!ToggleSelfMuteMod || !VoiceChannelMod || !FluxDispatcher || !MediaEngineStore || !SetVideoMod || !StopStreamMod || !ApplicationStreamingStore) {
         resolveModules(true);
       }
       ensureSubscribed();
@@ -649,6 +886,81 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
           }
           break;
         }
+        case "set_video_enabled": {
+          const slot = String(cmd.slot || "");
+          const desired = Boolean(cmd.enabled);
+          const vcId = SelectedChannelStore?.getVoiceChannelId?.() || null;
+          if (!vcId) {
+            emit({ type: "action_feedback", slot, label: "Join Voice First" });
+            break;
+          }
+          if (typeof SetVideoMod?.setVideoEnabled === "function") {
+            SetVideoMod.setVideoEnabled(desired);
+            emitLog("info", `set_video_enabled(${desired}) via SetVideoMod`);
+          } else if (typeof FluxDispatcher?.dispatch === "function") {
+            FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: desired });
+            emitLog("info", `set_video_enabled(${desired}) via FluxDispatcher`);
+          } else {
+            const needles = desired
+              ? ["turn on camera", "enable video", "start video"]
+              : ["turn off camera", "disable video", "stop video"];
+            const clicked = clickVoicePanelButton(needles, 0);
+            if (clicked) {
+              emitLog("info", `set_video_enabled(${desired}) via DOM (${clicked})`);
+            } else {
+              emitLog("warn", "set_video_enabled failed: SetVideoMod, FluxDispatcher & DOM unresolved");
+              emit({ type: "action_feedback", slot, label: "Camera Unavailable" });
+            }
+          }
+          setTimeout(onVoiceChange, 120);
+          setTimeout(onVoiceChange, 450);
+          break;
+        }
+        case "toggle_screen_share": {
+          const slot = String(cmd.slot || "");
+          const vcId = SelectedChannelStore?.getVoiceChannelId?.() || null;
+          if (!vcId) {
+            emit({ type: "action_feedback", slot, label: "Join Voice First" });
+            break;
+          }
+          const activeStream = ApplicationStreamingStore?.getCurrentUserActiveStream?.() || null;
+          const isStreaming = Boolean(activeStream) || buildMediaStreamState().screen_sharing;
+          if (isStreaming) {
+            const streamKey = encodeActiveStreamKey(activeStream);
+            if (streamKey && typeof StopStreamMod?.stopStream === "function") {
+              StopStreamMod.stopStream(streamKey);
+              emitLog("info", `stop_screen_share via StopStreamMod (${streamKey})`);
+            } else {
+              const clicked = clickVoicePanelButton(["stop streaming", "stop sharing"], null);
+              if (clicked) {
+                emitLog("info", `stop_screen_share via DOM (${clicked})`);
+              } else if (streamKey && typeof FluxDispatcher?.dispatch === "function") {
+                FluxDispatcher.dispatch({ type: "STREAM_STOP", streamKey });
+                emitLog("info", `stop_screen_share via FluxDispatcher (${streamKey})`);
+              } else {
+                emitLog("warn", "stop_screen_share failed: StopStreamMod & DOM unresolved");
+                emit({ type: "action_feedback", slot, label: "Stop Failed" });
+              }
+            }
+            setTimeout(onVoiceChange, 120);
+            setTimeout(onVoiceChange, 500);
+          } else {
+            const clicked = clickVoicePanelButton(["share your screen", "share screen"], 1);
+            if (clicked) {
+              emitLog("info", `start_screen_share picker opened via DOM (${clicked})`);
+            } else if (typeof OpenGoLiveMod?.openGoLiveModal === "function") {
+              OpenGoLiveMod.openGoLiveModal({ analyticsLocation: "voice_panel" });
+              emitLog("info", "start_screen_share picker opened via openGoLiveModal");
+            } else {
+              emitLog("warn", "start_screen_share failed: neither voice panel button nor openGoLiveModal found");
+              emit({ type: "action_feedback", slot, label: "Picker Unavailable" });
+            }
+            setTimeout(onVoiceChange, 250);
+            setTimeout(onVoiceChange, 1200);
+            setTimeout(onVoiceChange, 3000);
+          }
+          break;
+        }
         case "refresh_all":
         case "refresh_voice":
         case "refresh_guilds": {
@@ -796,6 +1108,15 @@ pub fn ipc_action_to_bridge_cmd(action: &IpcAction) -> Option<Value> {
             "slot": slot,
             "sound_id": sound_id,
             "guild_id": guild_id,
+        })),
+        IpcAction::SetVideoEnabled { slot, enabled } => Some(json!({
+            "type": "set_video_enabled",
+            "slot": slot,
+            "enabled": enabled,
+        })),
+        IpcAction::ToggleScreenShare { slot } => Some(json!({
+            "type": "toggle_screen_share",
+            "slot": slot,
         })),
         IpcAction::RefreshGuildStats { guild_id } => {
             Some(json!({ "type": "fetch_guild_stats", "guild_id": guild_id }))
@@ -971,6 +1292,12 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                     if let Some(d) = v.get("deaf").and_then(|x| x.as_bool()) {
                         st.deaf = d;
                     }
+                    if let Some(ve) = v.get("video_enabled").and_then(|x| x.as_bool()) {
+                        st.video_enabled = ve;
+                    }
+                    if let Some(ss) = v.get("screen_sharing").and_then(|x| x.as_bool()) {
+                        st.screen_sharing = ss;
+                    }
                     if let Some(im) = v.get("input_mode").and_then(|x| x.as_str()) {
                         st.input_mode = im.to_string();
                     }
@@ -1061,6 +1388,13 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
             if let Some(stats) = persist_stats {
                 save_server_stats(client.data_dir(), &stats);
             }
+            if let Some(arr) = msg.get("unread_channel_ids").and_then(|x| x.as_array()) {
+                let unread_set: HashSet<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+                client.sync_unread_notification_channels(&unread_set);
+            }
             if became_online {
                 client.emit_notif(DiscordNotification::ConnectionChanged(true));
                 client.emit_notif(DiscordNotification::AuthStatusChanged { toast: None });
@@ -1077,16 +1411,24 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
         }
 
         "voice_settings" => {
-            let (mute_changed, deaf_changed, mode_changed) = {
+            let (mute_changed, deaf_changed, mode_changed, video_changed, stream_changed) = {
                 let mut st = client.state.write().unwrap();
                 let prev_m = st.mute;
                 let prev_d = st.deaf;
                 let prev_mode = st.input_mode.clone();
+                let prev_video = st.video_enabled;
+                let prev_stream = st.screen_sharing;
                 if let Some(m) = msg.get("mute").and_then(|x| x.as_bool()) {
                     st.mute = m;
                 }
                 if let Some(d) = msg.get("deaf").and_then(|x| x.as_bool()) {
                     st.deaf = d;
+                }
+                if let Some(ve) = msg.get("video_enabled").and_then(|x| x.as_bool()) {
+                    st.video_enabled = ve;
+                }
+                if let Some(ss) = msg.get("screen_sharing").and_then(|x| x.as_bool()) {
+                    st.screen_sharing = ss;
                 }
                 if let Some(im) = msg.get("input_mode").and_then(|x| x.as_str()) {
                     st.input_mode = im.to_string();
@@ -1101,6 +1443,8 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                     st.mute != prev_m,
                     st.deaf != prev_d,
                     st.input_mode != prev_mode,
+                    st.video_enabled != prev_video,
+                    st.screen_sharing != prev_stream,
                 )
             };
             client.emit_notif(DiscordNotification::VoiceSettingsChanged {
@@ -1108,11 +1452,19 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                 deaf_changed,
                 mode_changed,
             });
+            if video_changed || stream_changed {
+                client.emit_notif(DiscordNotification::MediaStreamChanged {
+                    video_changed,
+                    screen_share_changed: stream_changed,
+                });
+            }
         }
 
         "voice_channel" => {
-            {
+            let (video_changed, stream_changed) = {
                 let mut st = client.state.write().unwrap();
+                let prev_video = st.video_enabled;
+                let prev_stream = st.screen_sharing;
                 st.active_voice_channel_id = msg
                     .get("channel_id")
                     .and_then(|x| x.as_str())
@@ -1141,9 +1493,30 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                 } else if st.active_voice_channel_id.is_none() {
                     st.speaking_users.clear();
                 }
-            }
+                if st.active_voice_channel_id.is_none() {
+                    st.video_enabled = false;
+                    st.screen_sharing = false;
+                } else {
+                    if let Some(ve) = msg.get("video_enabled").and_then(|x| x.as_bool()) {
+                        st.video_enabled = ve;
+                    }
+                    if let Some(ss) = msg.get("screen_sharing").and_then(|x| x.as_bool()) {
+                        st.screen_sharing = ss;
+                    }
+                }
+                (
+                    st.video_enabled != prev_video,
+                    st.screen_sharing != prev_stream,
+                )
+            };
             client.emit_notif(DiscordNotification::VoiceChannelChanged);
             client.emit_notif(DiscordNotification::ParticipantsChanged);
+            if video_changed || stream_changed {
+                client.emit_notif(DiscordNotification::MediaStreamChanged {
+                    video_changed,
+                    screen_share_changed: stream_changed,
+                });
+            }
         }
 
         "speaking" => {
@@ -1211,9 +1584,14 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            if !author_id.is_empty() {
-                let channel_id = msg
-                    .get("channel_id")
+            let channel_id = msg
+                .get("channel_id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if !author_id.is_empty() && channel_id.is_some() {
+                let guild_id = msg
+                    .get("guild_id")
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| s.to_string());
@@ -1238,21 +1616,22 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                     if let Some(existing) = st
                         .unread_notifications
                         .iter_mut()
-                        .find(|n| n.author_id == author_id)
+                        .find(|n| n.author_id == author_id && n.channel_id == channel_id)
                     {
                         existing.count = existing.count.saturating_add(1);
-                        if channel_id.is_some() {
-                            existing.channel_id = channel_id;
+                        if guild_id.is_some() {
+                            existing.guild_id = guild_id.clone();
                         }
                     } else {
                         st.unread_notifications.insert(
                             0,
                             UnreadNotification {
-                                author_id,
+                                author_id: author_id.clone(),
                                 channel_id,
+                                guild_id,
                                 username,
-                                avatar_hash,
-                                icon_url,
+                                avatar_hash: avatar_hash.clone(),
+                                icon_url: icon_url.clone(),
                                 count: 1,
                             },
                         );
@@ -1261,7 +1640,28 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                     st.unread_notifications.clone()
                 };
                 save_unread_notifications(client.data_dir(), &snapshot);
+                client.cached_avatar_path(&author_id, avatar_hash.as_deref(), icon_url.as_deref());
                 client.emit_notif(DiscordNotification::NotificationReceived);
+            }
+        }
+
+        "notifications_clear_channel" => {
+            if let Some(cid) = msg
+                .get("channel_id")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                client.clear_notifications_for_channel(cid);
+            }
+        }
+
+        "notifications_sync" => {
+            if let Some(arr) = msg.get("unread_channel_ids").and_then(|x| x.as_array()) {
+                let unread_set: HashSet<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+                client.sync_unread_notification_channels(&unread_set);
             }
         }
 
@@ -1300,6 +1700,24 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
             client.emit_notif(DiscordNotification::SoundboardFeedback { slot, ok, label });
         }
 
+        "action_feedback" => {
+            let slot = msg
+                .get("slot")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(label) = msg
+                .get("label")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                client.emit_notif(DiscordNotification::ActionFeedback {
+                    slot,
+                    label: label.to_string(),
+                });
+            }
+        }
+
         "bridge_log" => {
             let lvl = msg
                 .get("level")
@@ -1327,6 +1745,8 @@ fn mark_bridge_disconnected(client: &DiscordClient, status: String) {
         st.authorizing = false;
         st.active_voice_channel_id = None;
         st.active_voice_guild_id = None;
+        st.video_enabled = false;
+        st.screen_sharing = false;
         st.participants.clear();
         st.speaking_users.clear();
         st.status_message = status;
@@ -1708,6 +2128,25 @@ mod tests {
             sb_cmd,
             json!({ "type": "play_soundboard", "slot": "key_0", "sound_id": "42", "guild_id": "100" })
         );
+
+        let cam_cmd = ipc_action_to_bridge_cmd(&IpcAction::SetVideoEnabled {
+            slot: "key_1".into(),
+            enabled: true,
+        })
+        .unwrap();
+        assert_eq!(
+            cam_cmd,
+            json!({ "type": "set_video_enabled", "slot": "key_1", "enabled": true })
+        );
+
+        let share_cmd = ipc_action_to_bridge_cmd(&IpcAction::ToggleScreenShare {
+            slot: "key_2".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            share_cmd,
+            json!({ "type": "toggle_screen_share", "slot": "key_2" })
+        );
     }
 
     #[tokio::test]
@@ -1727,7 +2166,7 @@ mod tests {
                 "type": "state_snapshot",
                 "client": "Vesktop (CDP)",
                 "user": { "id": "1", "username": "oscar", "global_name": "Oscar", "avatar": null },
-                "voice": { "mute": true, "deaf": false, "input_mode": "VOICE_ACTIVITY", "input_volume": 85.0, "output_volume": 120.0 },
+                "voice": { "mute": true, "deaf": false, "video_enabled": true, "screen_sharing": false, "input_mode": "VOICE_ACTIVITY", "input_volume": 85.0, "output_volume": 120.0 },
                 "guilds": [{ "id": "g1", "name": "Ballista HQ", "icon_url": null }],
                 "active_voice": {
                     "channel_id": "vc1",
@@ -1746,6 +2185,8 @@ mod tests {
             assert_eq!(st.user.display_name(), "Oscar");
             assert!(st.mute);
             assert!(!st.deaf);
+            assert!(st.video_enabled);
+            assert!(!st.screen_sharing);
             assert_eq!(st.input_volume, 85.0);
             assert_eq!(st.output_volume, 120.0);
             assert_eq!(st.guilds.len(), 1);
@@ -1762,14 +2203,28 @@ mod tests {
         );
         apply_bridge_message(
             &client,
-            &json!({ "type": "voice_settings", "mute": false, "deaf": true }),
+            &json!({ "type": "voice_settings", "mute": false, "deaf": true, "video_enabled": false, "screen_sharing": true }),
             "Vesktop (CDP)",
         );
         {
             let st = client.state.read().unwrap();
             assert!(!st.mute);
             assert!(st.deaf);
+            assert!(!st.video_enabled);
+            assert!(st.screen_sharing);
             assert!(!st.speaking_users.contains("2"));
+        }
+
+        // Leaving voice channel must reset both video_enabled and screen_sharing to false
+        apply_bridge_message(
+            &client,
+            &json!({ "type": "voice_channel", "channel_id": null, "guild_id": null, "channel_name": "", "participants": [] }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert!(!st.video_enabled);
+            assert!(!st.screen_sharing);
         }
 
         // Drain notifications to verify events fired
@@ -1844,6 +2299,89 @@ mod tests {
         assert_eq!(second_v, json!({ "type": "set_voice_mute", "mute": true }));
 
         assert!(client.state.read().unwrap().is_online());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn notifications_filter_ghosts_and_sync_clears_from_discord() {
+        let tmp = std::env::temp_dir()
+            .join(format!("ballista_discord_notif_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let cfg = DiscordConfig {
+            client_mode: ClientMode::ThirdPartyCdp,
+            ..Default::default()
+        };
+        let client = DiscordClient::start(cfg, tmp.clone(), tmp.clone(), ntx);
+
+        // Ghost notification with empty channel_id must be ignored
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "notification",
+                "author_id": "99",
+                "channel_id": "",
+                "username": "Ghost"
+            }),
+            "Vesktop (CDP)",
+        );
+        assert_eq!(client.state.read().unwrap().unread_notifications.len(), 0);
+
+        // Two real notifications: one DM, one server mention with guild_id
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "notification",
+                "author_id": "10",
+                "channel_id": "dm_1",
+                "guild_id": null,
+                "username": "Alice"
+            }),
+            "Vesktop (CDP)",
+        );
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "notification",
+                "author_id": "20",
+                "channel_id": "srv_ch_2",
+                "guild_id": "guild_99",
+                "username": "Bob"
+            }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert_eq!(st.unread_notifications.len(), 2);
+            let srv = st
+                .unread_notifications
+                .iter()
+                .find(|n| n.author_id == "20")
+                .unwrap();
+            assert_eq!(srv.guild_id.as_deref(), Some("guild_99"));
+            assert_eq!(srv.channel_id.as_deref(), Some("srv_ch_2"));
+        }
+
+        // Reading srv_ch_2 in Discord/Vesktop clears only srv_ch_2
+        apply_bridge_message(
+            &client,
+            &json!({ "type": "notifications_clear_channel", "channel_id": "srv_ch_2" }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert_eq!(st.unread_notifications.len(), 1);
+            assert_eq!(st.unread_notifications[0].channel_id.as_deref(), Some("dm_1"));
+        }
+
+        // Bulk sync reporting no remaining unread channels clears dm_1 too
+        apply_bridge_message(
+            &client,
+            &json!({ "type": "notifications_sync", "unread_channel_ids": [] }),
+            "Vesktop (CDP)",
+        );
+        assert_eq!(client.state.read().unwrap().unread_notifications.len(), 0);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

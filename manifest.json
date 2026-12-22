@@ -1,7 +1,7 @@
 {
   "id": "com_oparada_BallistaDiscord",
   "name": "Discord",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "author": "oparada1988",
   "license": "GPL-3.0-or-later",
   "runtime": "ballista",
@@ -14,7 +14,7 @@
   "icon": "assets/icon.png",
   "thumbnail": "assets/thumbnail.png",
   "short_description": "Native Rust Discord control suite for Official Discord & third-party clients (Vesktop, Equibop, Legcord, ArmCord) with animated keys, Call Mixer dials, soundboard & notifications.",
-  "description": "A native Rust Discord integration built specifically for Ballista — supporting Official Discord (local IPC), Vesktop / Equibop / Legcord / ArmCord (built-in DevTools bridge, zero OAuth required), and Vencord / Equicord via the bundled BallistaRPC companion plugin.\n\nIncludes all 10 Discord actions with crisp native icons, one-shot event-triggered animations (zero idle CPU/FPS), full 2-state per-key custom icon support, and enhanced Stream Deck + dials: Microphone Mute + Input Volume dial, Deafen + Output Volume dial, interactive Call Mixer with per-speaker volume, solid speaking indicators & touch-zones, Voice Channel carousel dial, Push to Talk, Input Mode toggle, Soundboard clips with custom emoji/Twemoji artwork, Text Channel quick switcher, Server Status with live member count & unread badges, and Notification Hub with cycling sender avatars and hold-to-clear progress ring.",
+  "description": "A native Rust Discord integration built specifically for Ballista — supporting Official Discord (local IPC), Vesktop / Equibop / Legcord / ArmCord (built-in DevTools bridge, zero OAuth required), and Vencord / Equicord via the bundled BallistaRPC companion plugin.\n\nIncludes all 12 Discord actions with crisp native icons, one-shot event-triggered animations (zero idle CPU/FPS), full 2-state per-key custom icon support, and enhanced Stream Deck + dials: Microphone Mute + Input Volume dial, Deafen + Output Volume dial, interactive Call Mixer with per-speaker volume, solid speaking indicators & touch-zones, Voice Channel carousel dial, Push to Talk, Input Mode toggle, Discord Camera toggle, Screen Share toggle, Soundboard clips with custom emoji/Twemoji artwork, Text Channel quick switcher, Server Status with live member count & unread badges, and Notification Hub with cycling sender avatars and hold-to-clear progress ring.",
   "tags": [
     "Streaming",
     "Communication",
@@ -59,6 +59,22 @@
       "icon": "audio-card-symbolic",
       "surfaces": ["keys"],
       "states": ["Voice Activity", "Push to Talk"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::VideoAction",
+      "name": "Discord Camera",
+      "description": "Toggle your Discord camera/video on or off during a voice call",
+      "icon": "camera-web-symbolic",
+      "surfaces": ["keys"],
+      "states": ["Camera Off", "Camera On"]
+    },
+    {
+      "id": "com_oparada_BallistaDiscord::ScreenShareAction",
+      "name": "Screen Share",
+      "description": "Start or stop Discord screen sharing during a voice call (opens client/Wayland picker to start; 1-click stop when live)",
+      "icon": "video-display-symbolic",
+      "surfaces": ["keys"],
+      "states": ["Idle", "Live"]
     },
     {
       "id": "com_oparada_BallistaDiscord::SoundboardAction",

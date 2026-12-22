@@ -221,6 +221,8 @@ impl PluginState {
             ("DeafenAction", "Discord Deafen", "audio-headphones-symbolic", true, true, &["Undeafened", "Deafened"]),
             ("PushToTalkAction", "Push to Talk", "microphone-sensitivity-high-symbolic", true, false, &["Idle", "Talking"]),
             ("InputModeAction", "Discord Input Mode", "audio-card-symbolic", true, false, &["Voice Activity", "Push to Talk"]),
+            ("VideoAction", "Discord Camera", "camera-web-symbolic", true, false, &["Camera Off", "Camera On"]),
+            ("ScreenShareAction", "Screen Share", "video-display-symbolic", true, false, &["Idle", "Live"]),
             ("SoundboardAction", "Soundboard Sound", "folder-music-symbolic", true, false, &[]),
             ("VoiceChannelAction", "Voice Channel Switch", "call-start-symbolic", true, true, &["Idle", "Connected"]),
             ("TextChannelAction", "Text Channel Switch", "chat-message-new-symbolic", true, false, &[]),
@@ -462,6 +464,26 @@ impl PluginState {
                 let mut r0 = BridgeConfigRow::new(0, "ActionRow", "Discord Input Mode");
                 r0.subtitle = "Press key to toggle Discord voice input setting between Voice Activity and Push to Talk.".into();
                 rows.push(r0);
+            }
+
+            "VideoAction" => {
+                let mut r0 = BridgeConfigRow::new(0, "ActionRow", "Discord Camera");
+                r0.subtitle = "Press during a voice call for an instant 1-click camera on/off toggle with live sync and 2-state custom icon support.".into();
+                rows.push(r0);
+
+                let mut r1 = BridgeConfigRow::new(1, "ActionRow", "Client Compatibility");
+                r1.subtitle = "Full native toggle on Vesktop / Equibop / Legcord / ArmCord (DevTools Bridge or BallistaRPC). Official Discord restricts camera RPC writes to partner apps (live status still syncs).".into();
+                rows.push(r1);
+            }
+
+            "ScreenShareAction" => {
+                let mut r0 = BridgeConfigRow::new(0, "ActionRow", "Screen Share");
+                r0.subtitle = "Press during a voice call to open the screen/window picker (complete the Wayland/GNOME prompt to go live); press again while live to stop sharing in 1 click. Supports 2-state custom icons.".into();
+                rows.push(r0);
+
+                let mut r1 = BridgeConfigRow::new(1, "ActionRow", "Client Compatibility");
+                r1.subtitle = "Full native control on Vesktop / Equibop / Legcord / ArmCord (DevTools Bridge or BallistaRPC). Official Discord restricts screen share RPC writes to partner apps (live status still syncs).".into();
+                rows.push(r1);
             }
 
             "SoundboardAction" => {
@@ -830,6 +852,8 @@ impl PluginState {
                 | "DeafenAction"
                 | "PushToTalkAction"
                 | "InputModeAction"
+                | "VideoAction"
+                | "ScreenShareAction"
                 | "VoiceChannelAction"
         );
         if !is_two_state {
@@ -843,6 +867,8 @@ impl PluginState {
             "DeafenAction" => st.deaf,
             "PushToTalkAction" => inst.ptt_talking,
             "InputModeAction" => st.input_mode == "PUSH_TO_TALK",
+            "VideoAction" => st.video_enabled,
+            "ScreenShareAction" => st.screen_sharing,
             "VoiceChannelAction" => {
                 let target_cid = inst.get_str("channel_id", "");
                 !target_cid.is_empty() && st.active_voice_channel_id.as_deref() == Some(target_cid.as_str())
@@ -925,6 +951,24 @@ impl PluginState {
                     (String::new(), "Voice Activity".into(), Some(12))
                 } else {
                     (String::new(), "Push To Talk".into(), Some(12))
+                }
+            }
+            "VideoAction" => {
+                if !online {
+                    (String::new(), "Disconnected".into(), Some(12))
+                } else if st.video_enabled {
+                    (String::new(), "Camera On".into(), Some(12))
+                } else {
+                    (String::new(), "Camera Off".into(), Some(12))
+                }
+            }
+            "ScreenShareAction" => {
+                if !online {
+                    (String::new(), "Disconnected".into(), Some(12))
+                } else if st.screen_sharing {
+                    (String::new(), "Live".into(), Some(12))
+                } else {
+                    (String::new(), "Screen Share".into(), Some(12))
                 }
             }
             "SoundboardAction" => {
@@ -1051,6 +1095,32 @@ impl PluginState {
                         ("input_push_to_talk.png", Some((AnimClip::InputMode, 42)))
                     };
                     render_animated_or_static_key(&self.assets, file, rest, None, clip, eff, 0.0)
+                }
+            }
+
+            "VideoAction" => {
+                if !online {
+                    render_animated_or_static_key(&self.assets, "camera_disconnected.png", None, None, None, eff, 0.0)
+                } else {
+                    let file = if st.video_enabled {
+                        "camera_on.png"
+                    } else {
+                        "camera_off.png"
+                    };
+                    render_animated_or_static_key(&self.assets, file, None, None, None, eff, 0.0)
+                }
+            }
+
+            "ScreenShareAction" => {
+                if !online {
+                    render_animated_or_static_key(&self.assets, "screenshare_disconnected.png", None, None, None, eff, 0.0)
+                } else {
+                    let file = if st.screen_sharing {
+                        "screenshare_active.png"
+                    } else {
+                        "screenshare.png"
+                    };
+                    render_animated_or_static_key(&self.assets, file, None, None, None, eff, 0.0)
                 }
             }
 
@@ -1458,6 +1528,8 @@ impl PluginState {
             "DeafenAction" => format!("{base}|{}|{:.0}", st.deaf, st.output_volume),
             "PushToTalkAction" => format!("{base}|{}", inst.ptt_talking),
             "InputModeAction" => format!("{base}|{}", st.input_mode),
+            "VideoAction" => format!("{base}|{}|{}", st.video_enabled, st.active_voice_channel_id.is_some()),
+            "ScreenShareAction" => format!("{base}|{}|{}", st.screen_sharing, st.active_voice_channel_id.is_some()),
             "SoundboardAction" => {
                 let gid = inst.get_str("guild_id", "");
                 let sid = inst.get_str("sound_id", "");
@@ -1597,6 +1669,51 @@ impl PluginState {
                 self.render_and_emit_slot(slot, emitter, false);
             }
 
+            "VideoAction" if is_down => {
+                if !st.is_online() {
+                    return;
+                }
+                if st.active_voice_channel_id.is_none() {
+                    if let Some(m) = self.slots.get_mut(slot) {
+                        m.set_transient_label("Join Voice First", 2.0);
+                        m.trigger_effect(AnimKind::Flash, DISCORD_RED);
+                    }
+                    self.render_and_emit_slot(slot, emitter, false);
+                    return;
+                }
+                let next = !st.video_enabled;
+                self.discord.set_video_enabled(slot, next);
+                if let Some(m) = self.slots.get_mut(slot) {
+                    m.trigger_effect(
+                        AnimKind::Flash,
+                        if next { DISCORD_GREEN } else { DISCORD_BLURPLE },
+                    );
+                }
+                self.render_and_emit_slot(slot, emitter, false);
+            }
+
+            "ScreenShareAction" if is_down => {
+                if !st.is_online() {
+                    return;
+                }
+                if st.active_voice_channel_id.is_none() {
+                    if let Some(m) = self.slots.get_mut(slot) {
+                        m.set_transient_label("Join Voice First", 2.0);
+                        m.trigger_effect(AnimKind::Flash, DISCORD_RED);
+                    }
+                    self.render_and_emit_slot(slot, emitter, false);
+                    return;
+                }
+                self.discord.toggle_screen_share(slot);
+                if let Some(m) = self.slots.get_mut(slot) {
+                    m.trigger_effect(
+                        AnimKind::Flash,
+                        if st.screen_sharing { DISCORD_BLURPLE } else { DISCORD_GREEN },
+                    );
+                }
+                self.render_and_emit_slot(slot, emitter, false);
+            }
+
             "SoundboardAction" if is_down => {
                 if !st.is_online() {
                     return;
@@ -1650,7 +1767,8 @@ impl PluginState {
                 if cid.is_empty() {
                     return;
                 }
-                self.discord.select_text_channel(cid);
+                self.discord.select_text_channel(cid.clone());
+                self.discord.clear_notifications_for_channel(&cid);
                 if let Some(m) = self.slots.get_mut(slot) {
                     m.trigger_clip(ClipPlayback::text_channel_ping());
                     m.trigger_effect(AnimKind::Flash, DISCORD_BLURPLE);
@@ -1663,6 +1781,7 @@ impl PluginState {
                 if !gid.is_empty() {
                     open_discord_uri(&format!("discord:///channels/{gid}"));
                     self.discord.clear_server_unreads(&gid);
+                    self.discord.clear_notifications_for_guild(&gid);
                 }
                 if let Some(m) = self.slots.get_mut(slot) {
                     m.trigger_clip(ClipPlayback::server_status_pulse());
@@ -1691,20 +1810,31 @@ impl PluginState {
                     if !was_held {
                         let cursor = self.slots.get(slot).map(|m| m.notif_cursor).unwrap_or(0);
                         let popped = self.discord.pop_notification_at(cursor);
-                        let uri = match popped.and_then(|n| n.channel_id) {
-                            Some(cid) => format!("discord:///channels/@me/{cid}"),
-                            None => "discord:///channels/@me".to_string(),
-                        };
-                        open_discord_uri(&uri);
+                        let cfg_mode = self.discord.config_snapshot().client_mode;
+                        if let Some(notif) = popped {
+                            if let Some(cid) = notif.channel_id.filter(|s| !s.is_empty()) {
+                                if cfg_mode != ClientMode::OfficialIpc {
+                                    self.discord.select_text_channel(cid);
+                                } else {
+                                    let gid = notif.guild_id.as_deref().unwrap_or("@me");
+                                    open_discord_uri(&format!("discord:///channels/{gid}/{cid}"));
+                                }
+                            } else if cfg_mode == ClientMode::OfficialIpc {
+                                open_discord_uri("discord:///channels/@me");
+                            }
+                        } else if cfg_mode == ClientMode::OfficialIpc {
+                            open_discord_uri("discord:///channels/@me");
+                        }
                         let remaining = self.discord.state.read().unwrap().total_unread_notifications();
                         if let Some(m) = self.slots.get_mut(slot) {
                             if remaining == 0 {
+                                m.notif_cursor = 0;
                                 m.trigger_clip(ClipPlayback::notification_clear());
                             } else {
                                 m.trigger_effect(AnimKind::Flash, DISCORD_BLURPLE);
                             }
                         }
-                        self.render_and_emit_slot(slot, emitter, false);
+                        self.render_all_slots(emitter, false);
                     } else {
                         self.render_and_emit_slot(slot, emitter, false);
                     }
@@ -2011,12 +2141,14 @@ impl PluginState {
         match action_stem(&inst_ro.action_id) {
             "NotificationAction" => {
                 self.discord.clear_all_notifications();
-                if let Some(m) = self.slots.get_mut(slot) {
-                    m.notif_cursor = 0;
-                    m.set_transient_label("Cleared", 1.2);
-                    m.trigger_clip(ClipPlayback::notification_clear());
+                for inst in self.slots.values_mut() {
+                    if action_stem(&inst.action_id) == "NotificationAction" {
+                        inst.notif_cursor = 0;
+                        inst.set_transient_label("Cleared", 1.2);
+                        inst.trigger_clip(ClipPlayback::notification_clear());
+                    }
                 }
-                self.render_and_emit_slot(slot, emitter, false);
+                self.render_all_slots(emitter, false);
             }
             "CallMixerAction" => {
                 let st = self.discord.state.read().unwrap().clone();
@@ -2448,6 +2580,36 @@ fn render_two_state_preview_pixmap(
                 )
             }
         }
+        "VideoAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "camera_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "camera_on.png" } else { "camera_off.png" },
+                    None,
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
+        "ScreenShareAction" => {
+            if !online {
+                render_animated_or_static_key(bank, "screenshare_disconnected.png", None, None, None, None, 0.0)
+            } else {
+                render_animated_or_static_key(
+                    bank,
+                    if on { "screenshare_active.png" } else { "screenshare.png" },
+                    None,
+                    None,
+                    None,
+                    None,
+                    0.0,
+                )
+            }
+        }
         "VoiceChannelAction" => {
             if !online {
                 render_animated_or_static_key(bank, "voice_channel_disconnected.png", None, None, None, None, 0.0)
@@ -2591,6 +2753,30 @@ async fn main() {
                             rows: st.build_plugin_settings_rows(),
                         });
                     }
+                    DiscordNotification::MediaStreamChanged {
+                        video_changed,
+                        screen_share_changed,
+                    } => {
+                        let dstate = st.discord.state.read().unwrap().clone();
+                        for inst in st.slots.values_mut() {
+                            match action_stem(&inst.action_id) {
+                                "VideoAction" if video_changed => {
+                                    inst.trigger_effect(
+                                        AnimKind::Flash,
+                                        if dstate.video_enabled { DISCORD_GREEN } else { DISCORD_BLURPLE },
+                                    );
+                                }
+                                "ScreenShareAction" if screen_share_changed => {
+                                    inst.trigger_effect(
+                                        AnimKind::Flash,
+                                        if dstate.screen_sharing { DISCORD_GREEN } else { DISCORD_BLURPLE },
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        st.render_all_slots(&em_n, false);
+                    }
                     DiscordNotification::VoiceChannelChanged => {
                         let dstate = st.discord.state.read().unwrap().clone();
                         for (slot, inst) in st.slots.iter_mut() {
@@ -2636,6 +2822,17 @@ async fn main() {
                         }
                         st.render_all_slots(&em_n, false);
                     }
+                    DiscordNotification::NotificationsUpdated => {
+                        let total = st.discord.state.read().unwrap().total_unread_notifications();
+                        if total == 0 {
+                            for inst in st.slots.values_mut() {
+                                if action_stem(&inst.action_id) == "NotificationAction" {
+                                    inst.notif_cursor = 0;
+                                }
+                            }
+                        }
+                        st.render_all_slots(&em_n, false);
+                    }
                     DiscordNotification::ListsChanged => {
                         st.emit_all_config_rows(&em_n);
                         st.render_all_slots(&em_n, false);
@@ -2658,6 +2855,13 @@ async fn main() {
                                 inst.trigger_clip(ClipPlayback::soundboard_blast());
                                 inst.trigger_effect(AnimKind::SoundRipple, DISCORD_GREEN);
                             }
+                        }
+                        st.render_and_emit_slot(&slot, &em_n, false);
+                    }
+                    DiscordNotification::ActionFeedback { slot, label } => {
+                        if let Some(inst) = st.slots.get_mut(&slot) {
+                            inst.set_transient_label(label, 2.0);
+                            inst.trigger_effect(AnimKind::Flash, DISCORD_RED);
                         }
                         st.render_and_emit_slot(&slot, &em_n, false);
                     }
@@ -2990,8 +3194,26 @@ async fn main() {
 
             "key_event" => {
                 if let Some(slot) = cmd.slot.as_deref() {
-                    let is_down = cmd.event.as_deref() == Some("down");
-                    st.handle_key_event(slot, is_down, &emitter);
+                    match cmd.event.as_deref() {
+                        Some("down") => {
+                            st.handle_key_event(slot, true, &emitter);
+                        }
+                        Some("up") => {
+                            st.handle_key_event(slot, false, &emitter);
+                        }
+                        Some("hold_start") => {
+                            let is_notif_holding = st.slots.get(slot).is_some_and(|inst| {
+                                action_stem(&inst.action_id) == "NotificationAction"
+                                    && !inst.hold_triggered
+                            });
+                            if is_notif_holding {
+                                st.execute_hold_action(slot, &emitter);
+                            }
+                        }
+                        // Ignore synthetic "short_up" / "hold_stop" events so release logic
+                        // (NotificationAction tap & PushToTalkAction mute) never double-fires!
+                        _ => {}
+                    }
                 }
             }
 
@@ -3037,9 +3259,9 @@ mod tests {
     use crate::protocol::pixmap_to_png;
 
     #[test]
-    fn all_10_actions_use_symbolic_sidebar_icons_and_state_metadata() {
+    fn all_12_actions_use_symbolic_sidebar_icons_and_state_metadata() {
         let metas = PluginState::build_action_metas();
-        assert_eq!(metas.len(), 10);
+        assert_eq!(metas.len(), 12);
 
         let mut two_state_count = 0usize;
         for m in &metas {
@@ -3063,7 +3285,7 @@ mod tests {
                 two_state_count += 1;
             }
         }
-        assert_eq!(two_state_count, 5, "Expected 5 two-state Discord actions");
+        assert_eq!(two_state_count, 7, "Expected 7 two-state Discord actions");
 
         let selector_svg = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/discord-symbolic.svg");
         assert!(selector_svg.is_file(), "Missing assets/discord-symbolic.svg");
@@ -3214,6 +3436,10 @@ mod tests {
             render_animated_or_static_key(&bank, "push_to_talk_talking.png", Some((AnimClip::PushToTalk, 33)), None, None, None, 0.0),
             render_animated_or_static_key(&bank, "input_voice_activity.png", Some((AnimClip::InputMode, 0)), None, None, None, 0.0),
             render_animated_or_static_key(&bank, "input_push_to_talk.png", Some((AnimClip::InputMode, 42)), None, None, None, 0.0),
+            render_animated_or_static_key(&bank, "camera_off.png", None, None, None, None, 0.0),
+            render_animated_or_static_key(&bank, "camera_on.png", None, None, None, None, 0.0),
+            render_animated_or_static_key(&bank, "screenshare.png", None, None, None, None, 0.0),
+            render_animated_or_static_key(&bank, "screenshare_active.png", None, None, None, None, 0.0),
             render_soundboard_key(&bank, true, None, Some(&sb_clip), Some(OneShotEffect::new(AnimKind::SoundRipple, DISCORD_BLURPLE))),
             render_animated_or_static_key(&bank, "voice_channel_active.png", None, None, None, None, 0.0),
             render_animated_or_static_key(&bank, "text_channel.png", Some((AnimClip::TextChannel, 0)), None, None, None, 0.0),
@@ -3274,6 +3500,8 @@ mod tests {
             ("com_oparada_BallistaDiscord::DeafenAction", "deafen_disconnected.png"),
             ("com_oparada_BallistaDiscord::PushToTalkAction", "push_to_talk_disconnected.png"),
             ("com_oparada_BallistaDiscord::InputModeAction", "input_voice_activity_disconnected.png"),
+            ("com_oparada_BallistaDiscord::VideoAction", "camera_disconnected.png"),
+            ("com_oparada_BallistaDiscord::ScreenShareAction", "screenshare_disconnected.png"),
             ("com_oparada_BallistaDiscord::VoiceChannelAction", "voice_channel_disconnected.png"),
         ];
 

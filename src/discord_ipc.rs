@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command as TokioCommand;
@@ -154,6 +154,8 @@ pub struct CallParticipant {
 pub struct UnreadNotification {
     pub author_id: String,
     pub channel_id: Option<String>,
+    #[serde(default)]
+    pub guild_id: Option<String>,
     pub username: String,
     pub avatar_hash: Option<String>,
     pub icon_url: Option<String>,
@@ -178,6 +180,8 @@ pub struct DiscordState {
     pub user: DiscordUser,
     pub mute: bool,
     pub deaf: bool,
+    pub video_enabled: bool,
+    pub screen_sharing: bool,
     pub input_mode: String, // "VOICE_ACTIVITY" or "PUSH_TO_TALK"
     pub input_volume: f64,  // 0.0..=100.0
     pub output_volume: f64, // 0.0..=200.0
@@ -206,6 +210,8 @@ impl Default for DiscordState {
             user: DiscordUser::default(),
             mute: false,
             deaf: false,
+            video_enabled: false,
+            screen_sharing: false,
             input_mode: "VOICE_ACTIVITY".to_string(),
             input_volume: 100.0,
             output_volume: 100.0,
@@ -295,11 +301,16 @@ pub enum DiscordNotification {
         deaf_changed: bool,
         mode_changed: bool,
     },
+    MediaStreamChanged {
+        video_changed: bool,
+        screen_share_changed: bool,
+    },
     VoiceChannelChanged,
     ParticipantsChanged,
     SpeakingChanged,
     ListsChanged,
     NotificationReceived,
+    NotificationsUpdated,
     ServerStatsChanged,
     AssetReady,
     AuthStatusChanged {
@@ -309,6 +320,10 @@ pub enum DiscordNotification {
         slot: String,
         ok: bool,
         label: Option<String>,
+    },
+    ActionFeedback {
+        slot: String,
+        label: String,
     },
 }
 
@@ -325,6 +340,13 @@ pub(crate) enum IpcAction {
         slot: String,
         sound_id: String,
         guild_id: String,
+    },
+    SetVideoEnabled {
+        slot: String,
+        enabled: bool,
+    },
+    ToggleScreenShare {
+        slot: String,
     },
     RefreshGuildStats {
         guild_id: String,
@@ -354,6 +376,10 @@ pub(crate) enum PendingKind {
     },
     PlaySoundboardResult {
         slot: String,
+    },
+    ToggleMediaResult {
+        slot: String,
+        kind: &'static str,
     },
 }
 
@@ -647,6 +673,19 @@ impl DiscordClient {
         });
     }
 
+    pub fn set_video_enabled(&self, slot: &str, enabled: bool) {
+        let _ = self.action_tx.send(IpcAction::SetVideoEnabled {
+            slot: slot.to_string(),
+            enabled,
+        });
+    }
+
+    pub fn toggle_screen_share(&self, slot: &str) {
+        let _ = self.action_tx.send(IpcAction::ToggleScreenShare {
+            slot: slot.to_string(),
+        });
+    }
+
     pub fn clear_server_unreads(&self, guild_id: &str) {
         if guild_id.is_empty() {
             return;
@@ -683,6 +722,61 @@ impl DiscordClient {
             st.unread_notifications.clone()
         };
         save_unread_notifications(&self.data_dir, &snapshot);
+        let _ = self.notif_tx.send(DiscordNotification::NotificationsUpdated);
+    }
+
+    pub fn clear_notifications_for_channel(&self, channel_id: &str) {
+        if channel_id.is_empty() {
+            return;
+        }
+        let (changed, snapshot) = {
+            let mut st = self.state.write().unwrap();
+            let before = st.unread_notifications.len();
+            st.unread_notifications
+                .retain(|n| n.channel_id.as_deref() != Some(channel_id));
+            let changed = st.unread_notifications.len() != before;
+            (changed, st.unread_notifications.clone())
+        };
+        if changed {
+            save_unread_notifications(&self.data_dir, &snapshot);
+            let _ = self.notif_tx.send(DiscordNotification::NotificationsUpdated);
+        }
+    }
+
+    pub fn clear_notifications_for_guild(&self, guild_id: &str) {
+        if guild_id.is_empty() {
+            return;
+        }
+        let (changed, snapshot) = {
+            let mut st = self.state.write().unwrap();
+            let before = st.unread_notifications.len();
+            st.unread_notifications
+                .retain(|n| n.guild_id.as_deref() != Some(guild_id));
+            let changed = st.unread_notifications.len() != before;
+            (changed, st.unread_notifications.clone())
+        };
+        if changed {
+            save_unread_notifications(&self.data_dir, &snapshot);
+            let _ = self.notif_tx.send(DiscordNotification::NotificationsUpdated);
+        }
+    }
+
+    pub fn sync_unread_notification_channels(&self, active_unread_channels: &HashSet<String>) {
+        let (changed, snapshot) = {
+            let mut st = self.state.write().unwrap();
+            let before = st.unread_notifications.len();
+            st.unread_notifications.retain(|n| {
+                n.channel_id
+                    .as_deref()
+                    .is_some_and(|cid| active_unread_channels.contains(cid))
+            });
+            let changed = st.unread_notifications.len() != before;
+            (changed, st.unread_notifications.clone())
+        };
+        if changed {
+            save_unread_notifications(&self.data_dir, &snapshot);
+            let _ = self.notif_tx.send(DiscordNotification::NotificationsUpdated);
+        }
     }
 
     pub fn cached_guild_icon_path(&self, guild_id: &str) -> Option<PathBuf> {
@@ -903,6 +997,8 @@ impl DiscordClient {
                         st.authorizing = false;
                         st.active_voice_channel_id = None;
                         st.active_voice_guild_id = None;
+                        st.video_enabled = false;
+                        st.screen_sharing = false;
                         st.participants.clear();
                         st.speaking_users.clear();
                         st.status_message =
@@ -1105,6 +1201,42 @@ impl DiscordClient {
                                     guild_id,
                                 },
                             ).await?;
+                        }
+                        Some(IpcAction::SetVideoEnabled { slot, .. }) => {
+                            let in_voice = self.state.read().unwrap().active_voice_channel_id.is_some();
+                            if !in_voice {
+                                let _ = self.notif_tx.send(DiscordNotification::ActionFeedback {
+                                    slot,
+                                    label: "Join Voice First".into(),
+                                });
+                            } else {
+                                send_frame(
+                                    &mut transport,
+                                    &mut pending,
+                                    "TOGGLE_VIDEO",
+                                    None,
+                                    None,
+                                    PendingKind::ToggleMediaResult { slot, kind: "video" },
+                                ).await?;
+                            }
+                        }
+                        Some(IpcAction::ToggleScreenShare { slot }) => {
+                            let in_voice = self.state.read().unwrap().active_voice_channel_id.is_some();
+                            if !in_voice {
+                                let _ = self.notif_tx.send(DiscordNotification::ActionFeedback {
+                                    slot,
+                                    label: "Join Voice First".into(),
+                                });
+                            } else {
+                                send_frame(
+                                    &mut transport,
+                                    &mut pending,
+                                    "TOGGLE_SCREENSHARE",
+                                    None,
+                                    None,
+                                    PendingKind::ToggleMediaResult { slot, kind: "screenshare" },
+                                ).await?;
+                            }
                         }
                         Some(IpcAction::RefreshGuildStats { guild_id }) => {
                             send_frame(
@@ -1533,6 +1665,30 @@ impl DiscordClient {
                             });
                         }
                     }
+
+                    PendingKind::ToggleMediaResult { slot, kind } => {
+                        if is_err {
+                            let msg = data
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Restricted");
+                            eprintln!("[ballista-discord] Official IPC {kind} command rejected: {msg}");
+                            let _ = self.notif_tx.send(DiscordNotification::ActionFeedback {
+                                slot,
+                                label: "Partner RPC Only".into(),
+                            });
+                        } else {
+                            send_frame(
+                                transport,
+                                pending,
+                                "GET_SELECTED_VOICE_CHANNEL",
+                                None,
+                                None,
+                                PendingKind::GetSelectedVoiceChannel,
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
         }
@@ -1567,6 +1723,8 @@ impl DiscordClient {
                             st.active_voice_channel_name.clear();
                             st.participants.clear();
                             st.speaking_users.clear();
+                            st.video_enabled = false;
+                            st.screen_sharing = false;
                         }
                     }
                     let _ = self.notif_tx.send(DiscordNotification::VoiceChannelChanged);
@@ -1720,6 +1878,8 @@ impl DiscordClient {
 
         let my_uid = self.state.read().unwrap().user.id.clone();
         let mut parsed_participants = Vec::new();
+        let mut my_video_opt: Option<bool> = None;
+        let mut my_stream_opt: Option<bool> = None;
         if let Some(vs_arr) = data
             .as_object()
             .and_then(|m| m.get("voice_states"))
@@ -1733,6 +1893,15 @@ impl DiscordClient {
                     continue;
                 };
                 if !my_uid.is_empty() && uid == my_uid {
+                    let vs_inner = vs.get("voice_state");
+                    my_video_opt = vs_inner
+                        .and_then(|v| v.get("self_video"))
+                        .and_then(|v| v.as_bool())
+                        .or_else(|| vs.get("self_video").and_then(|v| v.as_bool()));
+                    my_stream_opt = vs_inner
+                        .and_then(|v| v.get("self_stream"))
+                        .and_then(|v| v.as_bool())
+                        .or_else(|| vs.get("self_stream").and_then(|v| v.as_bool()));
                     continue;
                 }
                 let username = user
@@ -1780,18 +1949,34 @@ impl DiscordClient {
             }
         }
 
-        let (ch_changed, parts_changed) = {
+        let (ch_changed, parts_changed, video_changed, stream_changed) = {
             let mut st = self.state.write().unwrap();
             let ch_changed = st.active_voice_channel_id != ch_id;
             let parts_changed = st.participants != parsed_participants;
+            let prev_video = st.video_enabled;
+            let prev_stream = st.screen_sharing;
             st.active_voice_channel_id = ch_id.clone();
             st.active_voice_guild_id = g_id;
             st.active_voice_channel_name = ch_name;
             st.participants = parsed_participants;
             if ch_id.is_none() {
                 st.speaking_users.clear();
+                st.video_enabled = false;
+                st.screen_sharing = false;
+            } else {
+                if let Some(v) = my_video_opt {
+                    st.video_enabled = v;
+                }
+                if let Some(s) = my_stream_opt {
+                    st.screen_sharing = s;
+                }
             }
-            (ch_changed, parts_changed)
+            (
+                ch_changed,
+                parts_changed,
+                st.video_enabled != prev_video,
+                st.screen_sharing != prev_stream,
+            )
         };
 
         if ch_changed {
@@ -1799,6 +1984,12 @@ impl DiscordClient {
         }
         if parts_changed || ch_changed {
             let _ = self.notif_tx.send(DiscordNotification::ParticipantsChanged);
+        }
+        if video_changed || stream_changed {
+            let _ = self.notif_tx.send(DiscordNotification::MediaStreamChanged {
+                video_changed,
+                screen_share_changed: stream_changed,
+            });
         }
         Ok(())
     }
@@ -1842,19 +2033,55 @@ impl DiscordClient {
     }
 
     fn handle_notification_create(&self, data: &Value) {
-        let channel_id = data
+        let Some(channel_id) = data
             .get("channel_id")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            // Ignore non-channel system/client notifications (prevents ghost badges that jump to Online Friends)
+            return;
+        };
         let message = data.get("message").unwrap_or(&Value::Null);
         let author = message.get("author").unwrap_or(&Value::Null);
-        let avatar_hash = author
-            .get("avatar")
+        let my_uid = self.state.read().unwrap().user.id.clone();
+
+        let mut author_id = author
+            .get("id")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let icon_url = data
             .get("icon_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if author_id.is_none() {
+            if let Some(ref u) = icon_url {
+                let parts: Vec<&str> = u.split('/').collect();
+                if let Some(pos) = parts.iter().position(|p| *p == "avatars") {
+                    if let Some(aid) = parts.get(pos + 1).filter(|s| !s.is_empty()) {
+                        author_id = Some((*aid).to_string());
+                    }
+                }
+            }
+        }
+        let Some(author_id) = author_id else {
+            // Ignore system notifications with no real sender ID (prevents generic Discord logo false positives)
+            return;
+        };
+        if !my_uid.is_empty() && author_id == my_uid {
+            return;
+        }
+
+        let guild_id = message
+            .get("guild_id")
+            .and_then(|v| v.as_str())
+            .or_else(|| data.get("guild_id").and_then(|v| v.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let avatar_hash = author
+            .get("avatar")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
@@ -1867,48 +2094,31 @@ impl DiscordClient {
             .unwrap_or("Notification")
             .to_string();
 
-        let mut author_id = author
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        if author_id.is_none() {
-            if let Some(ref u) = icon_url {
-                let parts: Vec<&str> = u.split('/').collect();
-                if let Some(pos) = parts.iter().position(|p| *p == "avatars") {
-                    if let Some(aid) = parts.get(pos + 1) {
-                        author_id = Some((*aid).to_string());
-                    }
-                }
-            }
-        }
-        let author_id = author_id.unwrap_or_else(|| {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            format!("notif_{secs}")
-        });
-
         let snapshot = {
             let mut st = self.state.write().unwrap();
             if let Some(existing) = st
                 .unread_notifications
                 .iter_mut()
-                .find(|n| n.author_id == author_id)
+                .find(|n| n.author_id == author_id && n.channel_id.as_deref() == Some(channel_id.as_str()))
             {
                 existing.count = existing.count.saturating_add(1);
-                if channel_id.is_some() {
-                    existing.channel_id = channel_id.clone();
+                if guild_id.is_some() {
+                    existing.guild_id = guild_id.clone();
                 }
             } else {
-                st.unread_notifications.push(UnreadNotification {
-                    author_id: author_id.clone(),
-                    channel_id,
-                    username,
-                    avatar_hash: avatar_hash.clone(),
-                    icon_url: icon_url.clone(),
-                    count: 1,
-                });
+                st.unread_notifications.insert(
+                    0,
+                    UnreadNotification {
+                        author_id: author_id.clone(),
+                        channel_id: Some(channel_id),
+                        guild_id,
+                        username,
+                        avatar_hash: avatar_hash.clone(),
+                        icon_url: icon_url.clone(),
+                        count: 1,
+                    },
+                );
+                st.unread_notifications.truncate(25);
             }
             st.unread_notifications.clone()
         };
@@ -1918,11 +2128,17 @@ impl DiscordClient {
     }
 
     fn handle_message_create(&self, data: &Value) {
+        let guild_id = data
+            .get("guild_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
         // Track guild unread counter if guild_id present
-        if let Some(gid) = data.get("guild_id").and_then(|v| v.as_str()) {
+        if let Some(ref gid) = guild_id {
             let persist = {
                 let mut st = self.state.write().unwrap();
-                let entry = st.server_unreads.entry(gid.to_string()).or_insert(0);
+                let entry = st.server_unreads.entry(gid.clone()).or_insert(0);
                 *entry = entry.saturating_add(1);
                 ServerStatsPersist {
                     unreads: st.server_unreads.clone(),
@@ -1935,12 +2151,39 @@ impl DiscordClient {
 
         let my_uid = self.state.read().unwrap().user.id.clone();
         let author = data.get("author").unwrap_or(&Value::Null);
-        let Some(author_id) = author.get("id").and_then(|v| v.as_str()) else {
+        let Some(author_id) = author
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
             return;
         };
         if !my_uid.is_empty() && author_id == my_uid {
             return;
         }
+        let Some(channel_id) = data
+            .get("channel_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            return;
+        };
+
+        // Only treat as a notification if it's a DM (no guild_id) or explicitly mentions the current user
+        let is_dm = guild_id.is_none();
+        let directly_mentioned = !my_uid.is_empty()
+            && data
+                .get("mentions")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|m| m.get("id").and_then(|x| x.as_str()) == Some(my_uid.as_str()))
+                });
+        if !is_dm && !directly_mentioned {
+            return;
+        }
+
         let avatar_hash = author
             .get("avatar")
             .and_then(|v| v.as_str())
@@ -1953,31 +2196,32 @@ impl DiscordClient {
             .or_else(|| author.get("username").and_then(|v| v.as_str()))
             .unwrap_or("Unknown")
             .to_string();
-        let channel_id = data
-            .get("channel_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
 
         let snapshot = {
             let mut st = self.state.write().unwrap();
             if let Some(existing) = st
                 .unread_notifications
                 .iter_mut()
-                .find(|n| n.author_id == author_id)
+                .find(|n| n.author_id == author_id && n.channel_id.as_deref() == Some(channel_id.as_str()))
             {
                 existing.count = existing.count.saturating_add(1);
-                if channel_id.is_some() {
-                    existing.channel_id = channel_id;
+                if guild_id.is_some() {
+                    existing.guild_id = guild_id.clone();
                 }
             } else {
-                st.unread_notifications.push(UnreadNotification {
-                    author_id: author_id.to_string(),
-                    channel_id,
-                    username,
-                    avatar_hash: avatar_hash.clone(),
-                    icon_url: None,
-                    count: 1,
-                });
+                st.unread_notifications.insert(
+                    0,
+                    UnreadNotification {
+                        author_id: author_id.to_string(),
+                        channel_id: Some(channel_id),
+                        guild_id,
+                        username,
+                        avatar_hash: avatar_hash.clone(),
+                        icon_url: None,
+                        count: 1,
+                    },
+                );
+                st.unread_notifications.truncate(25);
             }
             st.unread_notifications.clone()
         };

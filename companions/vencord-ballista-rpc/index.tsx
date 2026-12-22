@@ -4,10 +4,12 @@
  * Bridges third-party Discord clients (Vesktop, Equibop, Vencord, Equicord, Legcord)
  * to Ballista's native Rust Discord plugin over a local loopback WebSocket (127.0.0.1).
  *
- * Supports all 10 Ballista Discord actions with real-time 2-way state and zero OAuth2 setup:
+ * Supports all 12 Ballista Discord actions with real-time 2-way state and zero OAuth2 setup:
  *   - Microphone Mute & Input Volume dial
  *   - Deafen & Output Volume dial
  *   - Push to Talk & Input Mode toggle
+ *   - Discord Camera (instant 1-click video on/off toggle)
+ *   - Screen Share (opens client/Wayland picker to start; 1-click stop when live)
  *   - Call Mixer (live participants, speaking rings, per-user volume & local mute)
  *   - Voice Channel switcher (key + dial carousel)
  *   - Text Channel quick switcher
@@ -32,13 +34,19 @@ import {
 } from "@webpack/common";
 
 const MediaEngineStore = findStoreLazy("MediaEngineStore");
+const ApplicationStreamingStore = findStoreLazy("ApplicationStreamingStore");
 const GuildChannelStore = findStoreLazy("GuildChannelStore");
 const SpeakingStore = findStoreLazy("SpeakingStore");
 const ReadStateStore = findStoreLazy("ReadStateStore");
+const UserGuildSettingsStore = findStoreLazy("UserGuildSettingsStore");
 const SoundboardStore = findStoreLazy("SoundboardStore");
 
 const ToggleSelfMuteMod = findByPropsLazy("toggleSelfMute");
 const ToggleSelfDeafMod = findByPropsLazy("toggleSelfDeaf");
+const SetVideoMod = findByPropsLazy("setVideoEnabled");
+const StopStreamMod = findByPropsLazy("stopStream");
+const StreamKeyMod = findByPropsLazy("encodeStreamKey");
+const OpenGoLiveMod = findByPropsLazy("openGoLiveModal");
 const SetModeMod = findByPropsLazy("setMode");
 const SetInputVolMod = findByPropsLazy("setInputVolume");
 const SetOutputVolMod = findByPropsLazy("setOutputVolume");
@@ -87,6 +95,67 @@ function buildUser(u: any) {
     };
 }
 
+function getMyVoiceState(): any {
+    const meId = String(UserStore?.getCurrentUser?.()?.id ?? "");
+    const vcId = SelectedChannelStore?.getVoiceChannelId?.() ?? null;
+    if (!meId || !vcId) return null;
+    if (typeof (VoiceStateStore as any)?.getVoiceStateForUser === "function") {
+        const direct = (VoiceStateStore as any).getVoiceStateForUser(meId);
+        if (direct) return direct;
+    }
+    const states = VoiceStateStore?.getVoiceStatesForChannel?.(vcId) ?? {};
+    const list = Array.isArray(states) ? states : Object.values(states);
+    for (const vs of list as any[]) {
+        if (String(vs?.userId ?? vs?.user_id ?? "") === meId) return vs;
+    }
+    return null;
+}
+
+function buildMediaStreamState() {
+    const vcId = SelectedChannelStore?.getVoiceChannelId?.() ?? null;
+    if (!vcId) return { video_enabled: false, screen_sharing: false };
+    const myVs = getMyVoiceState();
+    return {
+        video_enabled: Boolean(MediaEngineStore?.isVideoEnabled?.() || myVs?.selfVideo),
+        screen_sharing: Boolean(ApplicationStreamingStore?.getCurrentUserActiveStream?.() || myVs?.selfStream),
+    };
+}
+
+function encodeActiveStreamKey(stream: any): string | null {
+    if (!stream) return null;
+    if (typeof StreamKeyMod?.encodeStreamKey === "function") {
+        const k = StreamKeyMod.encodeStreamKey(stream);
+        if (k) return String(k);
+    }
+    const cid = stream.channelId ?? stream.channel_id;
+    const oid = stream.ownerId ?? stream.owner_id ?? UserStore?.getCurrentUser?.()?.id;
+    const gid = stream.guildId ?? stream.guild_id;
+    if (!cid || !oid) return null;
+    return gid ? `guild:${gid}:${cid}:${oid}` : `call:${cid}:${oid}`;
+}
+
+function clickVoicePanelButton(labelNeedles: string[], fallbackIndex: number | null): boolean {
+    const buttons = Array.from(document.querySelectorAll("button[aria-label]")) as HTMLButtonElement[];
+    for (const btn of buttons) {
+        const lbl = String(btn.getAttribute("aria-label") || "").toLowerCase();
+        if (labelNeedles.some((needle) => lbl.includes(needle))) {
+            btn.click();
+            return true;
+        }
+    }
+    if (fallbackIndex !== null) {
+        const actionBars = Array.from(document.querySelectorAll('[class*="actionButtons_"]'));
+        for (const bar of actionBars) {
+            const btns = Array.from(bar.querySelectorAll("button")) as HTMLButtonElement[];
+            if (btns.length >= 2 && btns[fallbackIndex]) {
+                btns[fallbackIndex].click();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 function buildVoiceSettings() {
     const mute = Boolean(MediaEngineStore?.isSelfMute?.());
     const deaf = Boolean(MediaEngineStore?.isSelfDeaf?.());
@@ -99,9 +168,12 @@ function buildVoiceSettings() {
     const input_mode = rawMode.toUpperCase().includes("PUSH") ? "PUSH_TO_TALK" : "VOICE_ACTIVITY";
     const iv = Number(MediaEngineStore?.getInputVolume?.());
     const ov = Number(MediaEngineStore?.getOutputVolume?.());
+    const media = buildMediaStreamState();
     return {
         mute,
         deaf,
+        video_enabled: media.video_enabled,
+        screen_sharing: media.screen_sharing,
         input_mode,
         input_volume: Number.isFinite(iv) ? Math.max(0, Math.min(100, iv)) : 100,
         output_volume: Number.isFinite(ov) ? Math.max(0, Math.min(200, ov)) : 100,
@@ -226,6 +298,60 @@ function buildGuildStats(guildId: string) {
     return { unreads, online };
 }
 
+function isChannelMutedForNotifications(ch: any): boolean {
+    if (!ch?.id) return false;
+    const cid = String(ch.id);
+    const gid = ch.guild_id ? String(ch.guild_id) : null;
+    if (gid && UserGuildSettingsStore?.isMuted?.(gid)) return true;
+    if (UserGuildSettingsStore?.isChannelMuted?.(gid, cid)) return true;
+    return false;
+}
+
+function buildActiveUnreadNotificationChannels(): string[] | null {
+    if (!ReadStateStore) return null;
+    const active = new Set<string>();
+    const states = typeof ReadStateStore.getAllReadStates === "function"
+        ? ReadStateStore.getAllReadStates()
+        : null;
+    if (Array.isArray(states)) {
+        for (const rs of states) {
+            const cid = String(rs?.channelId ?? rs?.id ?? "");
+            if (!cid) continue;
+            const ch = ChannelStore?.getChannel?.(cid);
+            if (isChannelMutedForNotifications(ch)) continue;
+            const mentions = Number(ReadStateStore.getMentionCount?.(cid) ?? 0);
+            const isDm = Boolean(ch && (ch.type === 1 || ch.type === 3));
+            const dmUnread = isDm && Boolean(ReadStateStore.hasUnread?.(cid));
+            if (mentions > 0 || dmUnread) active.add(cid);
+        }
+        return Array.from(active);
+    }
+    const dms = (ChannelStore as any)?.getMutablePrivateChannels?.() ?? {};
+    for (const ch of Object.values(dms) as any[]) {
+        if (!ch?.id) continue;
+        const cid = String(ch.id);
+        if (isChannelMutedForNotifications(ch)) continue;
+        if (Number(ReadStateStore.getMentionCount?.(cid) ?? 0) > 0 || ReadStateStore.hasUnread?.(cid)) {
+            active.add(cid);
+        }
+    }
+    for (const g of buildGuilds()) {
+        if (UserGuildSettingsStore?.isMuted?.(g.id)) continue;
+        for (const ch of buildChannelsForGuild(g.id)) {
+            if (UserGuildSettingsStore?.isChannelMuted?.(g.id, ch.id)) continue;
+            if (Number(ReadStateStore.getMentionCount?.(ch.id) ?? 0) > 0) active.add(ch.id);
+        }
+    }
+    return Array.from(active);
+}
+
+function emitUnreadSync() {
+    const unreadIds = buildActiveUnreadNotificationChannels();
+    if (Array.isArray(unreadIds)) {
+        send({ type: "notifications_sync", unread_channel_ids: unreadIds });
+    }
+}
+
 function emitSnapshot() {
     const guilds = buildGuilds();
     const active_voice = buildActiveVoice();
@@ -247,6 +373,7 @@ function emitSnapshot() {
         speaking_users: active_voice.speaking_users,
         server_unreads,
         server_online,
+        unread_channel_ids: buildActiveUnreadNotificationChannels(),
     });
 }
 
@@ -395,6 +522,55 @@ function handleCommand(cmd: any) {
                 );
             break;
         }
+        case "set_video_enabled": {
+            const slot = String(cmd.slot || "");
+            const desired = Boolean(cmd.enabled);
+            const vcId = SelectedChannelStore?.getVoiceChannelId?.() ?? null;
+            if (!vcId) {
+                send({ type: "action_feedback", slot, label: "Join Voice First" });
+                break;
+            }
+            if (typeof SetVideoMod?.setVideoEnabled === "function") {
+                SetVideoMod.setVideoEnabled(desired);
+            } else {
+                FluxDispatcher.dispatch({ type: "MEDIA_ENGINE_SET_VIDEO_ENABLED", enabled: desired });
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 120);
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 450);
+            break;
+        }
+        case "toggle_screen_share": {
+            const slot = String(cmd.slot || "");
+            const vcId = SelectedChannelStore?.getVoiceChannelId?.() ?? null;
+            if (!vcId) {
+                send({ type: "action_feedback", slot, label: "Join Voice First" });
+                break;
+            }
+            const activeStream = ApplicationStreamingStore?.getCurrentUserActiveStream?.() ?? null;
+            const isStreaming = Boolean(activeStream) || buildMediaStreamState().screen_sharing;
+            if (isStreaming) {
+                const streamKey = encodeActiveStreamKey(activeStream);
+                if (streamKey && typeof StopStreamMod?.stopStream === "function") {
+                    StopStreamMod.stopStream(streamKey);
+                } else if (!clickVoicePanelButton(["stop streaming", "stop sharing"], null) && streamKey) {
+                    FluxDispatcher.dispatch({ type: "STREAM_STOP", streamKey });
+                }
+                setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 120);
+                setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 500);
+            } else {
+                if (!clickVoicePanelButton(["share your screen", "share screen"], 1)) {
+                    if (typeof OpenGoLiveMod?.openGoLiveModal === "function") {
+                        OpenGoLiveMod.openGoLiveModal({ analyticsLocation: "voice_panel" });
+                    } else {
+                        send({ type: "action_feedback", slot, label: "Picker Unavailable" });
+                    }
+                }
+                setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 250);
+                setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 1200);
+                setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 3000);
+            }
+            break;
+        }
         case "refresh_all":
         case "refresh_voice":
         case "refresh_guilds": {
@@ -405,7 +581,7 @@ function handleCommand(cmd: any) {
 }
 
 const onVoiceChange = () => send({ type: "voice_settings", ...buildVoiceSettings() });
-const onVoiceChannelChange = () => send({ type: "voice_channel", ...buildActiveVoice() });
+const onVoiceChannelChange = () => send({ type: "voice_channel", ...buildActiveVoice(), ...buildMediaStreamState() });
 const onSpeaking = (ev: any) => {
     const uid = String(ev?.userId ?? "");
     if (!uid) return;
@@ -413,35 +589,79 @@ const onSpeaking = (ev: any) => {
 };
 const onGuildListChange = () => send({ type: "guilds", guilds: buildGuilds() });
 const onMessageCreate = (ev: any) => {
+    if (ev?.optimistic) return;
     const msg = ev?.message;
-    if (!msg?.author) return;
+    if (!msg?.author?.id) return;
     const meId = String(UserStore?.getCurrentUser?.()?.id ?? "");
-    if (String(msg.author.id) === meId) return;
-    const ch = ChannelStore?.getChannel?.(msg.channel_id);
-    const isDm = ch && (ch.type === 1 || ch.type === 3);
-    const mentioned = Boolean(
-        msg.mention_everyone ||
-        (Array.isArray(msg.mentions) && msg.mentions.some((m: any) => String(m.id) === meId))
+    if (!meId || String(msg.author.id) === meId) return;
+    const cid = String(msg.channel_id ?? "");
+    if (!cid) return;
+    const ch = ChannelStore?.getChannel?.(cid);
+    const gid = ch?.guild_id ? String(ch.guild_id) : null;
+
+    if (gid) {
+        const st = buildGuildStats(gid);
+        send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+    }
+
+    const curCid = String(SelectedChannelStore?.getChannelId?.() ?? "");
+    if (curCid === cid && typeof document !== "undefined" && document.hasFocus?.()) return;
+    if (isChannelMutedForNotifications(ch)) return;
+
+    const isDm = Boolean(ch && (ch.type === 1 || ch.type === 3));
+    const directMention = Array.isArray(msg.mentions) && msg.mentions.some((m: any) => String(m?.id) === meId);
+    const everyoneMention = Boolean(
+        msg.mention_everyone &&
+        !(gid && UserGuildSettingsStore?.isSuppressEveryoneEnabled?.(gid))
     );
-    if (isDm || mentioned) {
+    let roleMention = false;
+    if (
+        gid &&
+        Array.isArray(msg.mention_roles) &&
+        msg.mention_roles.length > 0 &&
+        !UserGuildSettingsStore?.isSuppressRolesEnabled?.(gid)
+    ) {
+        const member = GuildMemberStore?.getMember?.(gid, meId);
+        const myRoles = Array.isArray(member?.roles) ? member.roles.map(String) : [];
+        roleMention = msg.mention_roles.some((rid: any) => myRoles.includes(String(rid)));
+    }
+
+    if (isDm || directMention || everyoneMention || roleMention) {
         const av = msg.author.avatar
             ? `https://cdn.discordapp.com/avatars/${msg.author.id}/${msg.author.avatar}.png?size=128`
             : null;
         send({
             type: "notification",
             author_id: String(msg.author.id),
-            channel_id: String(msg.channel_id || ""),
+            channel_id: cid,
+            guild_id: gid,
             username: String(msg.author.global_name || msg.author.globalName || msg.author.username || "User"),
             avatar_hash: msg.author.avatar ? String(msg.author.avatar) : null,
             icon_url: av,
-            guild_id: ch?.guild_id ? String(ch.guild_id) : null,
         });
     }
-    if (ch?.guild_id) {
-        const gid = String(ch.guild_id);
-        const st = buildGuildStats(gid);
-        send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+};
+const onChannelCleared = (ev: any) => {
+    const cid = String(ev?.channelId ?? ev?.channel_id ?? ev?.channel?.id ?? "");
+    if (cid) {
+        send({ type: "notifications_clear_channel", channel_id: cid });
+        const ch = ChannelStore?.getChannel?.(cid);
+        if (ch?.guild_id) {
+            const gid = String(ch.guild_id);
+            const st = buildGuildStats(gid);
+            send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+        }
     }
+    setTimeout(emitUnreadSync, 180);
+};
+const onBulkReadOrDelete = () => {
+    setTimeout(() => {
+        emitUnreadSync();
+        for (const g of buildGuilds()) {
+            const st = buildGuildStats(g.id);
+            send({ type: "server_stats", guild_id: g.id, unreads: st.unreads, online: st.online });
+        }
+    }, 200);
 };
 
 const FLUX_SUBS: Array<[string, (ev: any) => void]> = [
@@ -451,12 +671,27 @@ const FLUX_SUBS: Array<[string, (ev: any) => void]> = [
     ["AUDIO_SET_INPUT_VOLUME", onVoiceChange],
     ["AUDIO_SET_OUTPUT_VOLUME", onVoiceChange],
     ["MEDIA_ENGINE_SET_AUDIO_ENABLED", onVoiceChange],
+    ["MEDIA_ENGINE_SET_VIDEO_ENABLED", onVoiceChange],
+    ["STREAM_START", onVoiceChange],
+    ["STREAM_STOP", onVoiceChange],
+    ["STREAM_CREATE", onVoiceChange],
+    ["STREAM_DELETE", onVoiceChange],
+    ["STREAM_CLOSE", onVoiceChange],
     ["VOICE_STATE_UPDATES", onVoiceChannelChange],
     ["VOICE_CHANNEL_SELECT", onVoiceChannelChange],
     ["AUDIO_SET_LOCAL_VOLUME", onVoiceChannelChange],
     ["AUDIO_TOGGLE_LOCAL_MUTE", onVoiceChannelChange],
     ["SPEAKING", onSpeaking],
     ["MESSAGE_CREATE", onMessageCreate],
+    ["CHANNEL_ACK", onChannelCleared],
+    ["MESSAGE_ACK", onChannelCleared],
+    ["CHANNEL_SELECT", onChannelCleared],
+    ["CHANNEL_DELETE", onChannelCleared],
+    ["BULK_ACK", onBulkReadOrDelete],
+    ["MESSAGE_DELETE", onBulkReadOrDelete],
+    ["MESSAGE_DELETE_BULK", onBulkReadOrDelete],
+    ["USER_GUILD_SETTINGS_UPDATE", onBulkReadOrDelete],
+    ["WINDOW_FOCUS", onBulkReadOrDelete],
     ["GUILD_CREATE", onGuildListChange],
     ["GUILD_DELETE", onGuildListChange],
 ];
