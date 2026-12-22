@@ -3,9 +3,11 @@ mod draw;
 mod icons;
 mod protocol;
 mod render;
+mod third_party_bridge;
 
 use discord_ipc::{
-    load_config, save_config, CallParticipant, DiscordClient, DiscordNotification, DiscordState,
+    load_config, save_config, CallParticipant, ClientMode, DiscordClient, DiscordNotification,
+    DiscordState,
 };
 use draw::write_png_atomic;
 use protocol::{
@@ -260,51 +262,132 @@ impl PluginState {
     fn build_plugin_settings_rows(&self) -> Vec<BridgeConfigRow> {
         let cfg = self.discord.config_snapshot();
         let st = self.discord.state.read().unwrap().clone();
+        let is_official = cfg.client_mode == ClientMode::OfficialIpc;
+        let is_cdp = cfg.client_mode == ClientMode::ThirdPartyCdp;
+        let is_plugin = cfg.client_mode == ClientMode::ThirdPartyPlugin;
         let mut rows = Vec::new();
 
-        // 0: Client ID
-        let mut r0 = BridgeConfigRow::new(0, "EntryRow", "Client ID");
-        r0.subtitle = "From Discord Developer Portal → Application → General Information".into();
-        r0.text = cfg.client_id.clone();
+        // 0: Client Mode selector
+        let mut r0 = BridgeConfigRow::new(0, "ComboRow", "Discord Client Mode");
+        r0.subtitle = "Choose Official Discord IPC, Vesktop/Equibop/Legcord DevTools bridge, or BallistaRPC Vencord/Equicord plugin".into();
+        r0.options = vec![
+            "Official Discord (Local IPC)".into(),
+            "Vesktop / Third-Party (DevTools Bridge)".into(),
+            "Vencord / Equicord Plugin (BallistaRPC)".into(),
+        ];
+        r0.selected = cfg.client_mode.as_index();
         rows.push(r0);
 
-        // 1: Client Secret
-        let mut r1 = BridgeConfigRow::new(1, "PasswordRow", "Client Secret");
-        r1.subtitle = "From Discord Developer Portal → OAuth2 → Client Secret".into();
-        r1.text = cfg.client_secret.clone();
+        // 1: Client ID (Official IPC)
+        let mut r1 = BridgeConfigRow::new(1, "EntryRow", "Client ID");
+        r1.subtitle = "From Discord Developer Portal → Application → General Information".into();
+        r1.text = cfg.client_id.clone();
+        r1.visible = is_official;
         rows.push(r1);
 
-        // 2: Redirect URI
-        let mut r2 = BridgeConfigRow::new(2, "EntryRow", "Redirect URI");
-        r2.subtitle = "Must match OAuth2 Redirects in your Discord application (default http://localhost:9000)".into();
-        r2.text = cfg.redirect_uri.clone();
+        // 2: Client Secret (Official IPC)
+        let mut r2 = BridgeConfigRow::new(2, "PasswordRow", "Client Secret");
+        r2.subtitle = "From Discord Developer Portal → OAuth2 → Client Secret".into();
+        r2.text = cfg.client_secret.clone();
+        r2.visible = is_official;
         rows.push(r2);
 
-        // 3: Save & Reconnect button
-        let mut r3 = BridgeConfigRow::new(3, "ButtonRow", "Save Credentials");
-        r3.subtitle = "Persist client credentials and reconnect to local Discord IPC".into();
-        r3.button_label = "Save & Reconnect".into();
+        // 3: Redirect URI (Official IPC)
+        let mut r3 = BridgeConfigRow::new(3, "EntryRow", "Redirect URI");
+        r3.subtitle = "Must match OAuth2 Redirects in your Discord application (default http://localhost:9000)".into();
+        r3.text = cfg.redirect_uri.clone();
+        r3.visible = is_official;
         rows.push(r3);
 
-        // 4: Authorize / Re-Authorize button
-        let mut r4 = BridgeConfigRow::new(4, "ButtonRow", "Authorize with Discord");
-        r4.subtitle = "Prompt Discord desktop app to grant local voice, channel, soundboard & notification access".into();
-        r4.button_label = if st.authorizing {
+        // 4: Save & Reconnect button (Official IPC)
+        let mut r4 = BridgeConfigRow::new(4, "ButtonRow", "Save Credentials");
+        r4.subtitle = "Persist client credentials and reconnect to local Discord IPC".into();
+        r4.button_label = "Save & Reconnect".into();
+        r4.visible = is_official;
+        rows.push(r4);
+
+        // 5: Authorize / Re-Authorize button (Official IPC)
+        let mut r5 = BridgeConfigRow::new(5, "ButtonRow", "Authorize with Discord");
+        r5.subtitle = "Prompt Discord desktop app to grant local voice, channel, soundboard & notification access".into();
+        r5.button_label = if st.authorizing {
             "Authorizing…".into()
         } else if !cfg.access_token.is_empty() || st.authenticated {
             "Re-Authorize".into()
         } else {
             "Authorize".into()
         };
-        r4.sensitive = !st.authorizing;
-        r4.suggested = true;
-        rows.push(r4);
+        r5.sensitive = !st.authorizing;
+        r5.suggested = true;
+        r5.visible = is_official;
+        rows.push(r5);
 
-        // 5: Live Connection Status
-        let mut r5 = BridgeConfigRow::new(5, "ActionRow", "Connection Status");
-        r5.subtitle = if st.is_online() {
+        // 6: DevTools Port (Option 1A — CDP)
+        let mut r6 = BridgeConfigRow::new(6, "SpinRow", "DevTools Port");
+        r6.subtitle = "Localhost port passed to --remote-debugging-port (default 9222)".into();
+        r6.min = 1024.0;
+        r6.max = 65535.0;
+        r6.step = 1.0;
+        r6.value = cfg.cdp_port as f64;
+        r6.visible = is_cdp;
+        rows.push(r6);
+
+        // 7: Reconnect CDP button (Option 1A)
+        let mut r7 = BridgeConfigRow::new(7, "ButtonRow", "DevTools Bridge");
+        r7.subtitle = "Connect to running Vesktop / Equibop / Legcord / ArmCord client (no Discord OAuth needed)".into();
+        r7.button_label = "Connect Now".into();
+        r7.suggested = true;
+        r7.visible = is_cdp;
+        rows.push(r7);
+
+        // 8: CDP Setup Hint (Option 1A)
+        let mut r8 = BridgeConfigRow::new(8, "ActionRow", "Launch Flag Required");
+        r8.subtitle = format!(
+            "Launch your client with: --remote-debugging-port={} (e.g. vesktop --remote-debugging-port={})",
+            cfg.cdp_port, cfg.cdp_port
+        );
+        r8.visible = is_cdp;
+        rows.push(r8);
+
+        // 9: WebSocket Bridge Port (Option 1B — BallistaRPC Plugin)
+        let mut r9 = BridgeConfigRow::new(9, "SpinRow", "WebSocket Bridge Port");
+        r9.subtitle = "Localhost 127.0.0.1 port for the BallistaRPC Vencord/Equicord plugin (default 6469)".into();
+        r9.min = 1024.0;
+        r9.max = 65535.0;
+        r9.step = 1.0;
+        r9.value = cfg.ws_bridge_port as f64;
+        r9.visible = is_plugin;
+        rows.push(r9);
+
+        // 10: Optional Shared Auth Token (Option 1B)
+        let mut r10 = BridgeConfigRow::new(10, "PasswordRow", "Auth Token (Optional)");
+        r10.subtitle = "Optional shared secret matched in BallistaRPC plugin settings (leave blank for loopback-only)".into();
+        r10.text = cfg.ws_bridge_token.clone();
+        r10.visible = is_plugin;
+        rows.push(r10);
+
+        // 11: Restart WebSocket Bridge button (Option 1B)
+        let mut r11 = BridgeConfigRow::new(11, "ButtonRow", "Apply Bridge Settings");
+        r11.subtitle = "Restart local WebSocket listener on the configured port & token".into();
+        r11.button_label = "Restart Bridge".into();
+        r11.suggested = true;
+        r11.visible = is_plugin;
+        rows.push(r11);
+
+        // 12: BallistaRPC Setup Hint (Option 1B)
+        let mut r12 = BridgeConfigRow::new(12, "ActionRow", "Companion Plugin");
+        r12.subtitle = format!(
+            "Enable the BallistaRPC plugin in Vencord/Equicord and set port {} (no Discord OAuth or launch flags needed)",
+            cfg.ws_bridge_port
+        );
+        r12.visible = is_plugin;
+        rows.push(r12);
+
+        // 13: Live Connection Status (always visible)
+        let mut r13 = BridgeConfigRow::new(13, "ActionRow", "Connection Status");
+        r13.subtitle = if st.is_online() {
             format!(
-                "Connected as {} · {} servers · Mic {} · Deafen {}",
+                "Connected ({}) as {} · {} servers · Mic {} · Deafen {}",
+                st.client_label,
                 st.user.display_name(),
                 st.guilds.len(),
                 if st.mute { "Muted" } else { "Live" },
@@ -313,7 +396,7 @@ impl PluginState {
         } else {
             st.status_message.clone()
         };
-        rows.push(r5);
+        rows.push(r13);
 
         rows
     }
@@ -2778,18 +2861,30 @@ async fn main() {
             "set_plugin_settings_row" => {
                 if let Some(idx) = cmd.index {
                     let mut cfg = st.discord.config_snapshot();
+                    let mut reconnect_now = false;
+                    let mut refresh_rows = false;
                     match idx {
                         0 => {
-                            if let Some(t) = cmd.text {
-                                cfg.client_id = t.trim().to_string();
+                            if let Some(sel) = cmd.selected {
+                                let next_mode = ClientMode::from_index(sel);
+                                if cfg.client_mode != next_mode {
+                                    cfg.client_mode = next_mode;
+                                    reconnect_now = true;
+                                    refresh_rows = true;
+                                }
                             }
                         }
                         1 => {
                             if let Some(t) = cmd.text {
-                                cfg.client_secret = t.trim().to_string();
+                                cfg.client_id = t.trim().to_string();
                             }
                         }
                         2 => {
+                            if let Some(t) = cmd.text {
+                                cfg.client_secret = t.trim().to_string();
+                            }
+                        }
+                        3 => {
                             if let Some(t) = cmd.text {
                                 let trimmed = t.trim();
                                 cfg.redirect_uri = if trimmed.is_empty() {
@@ -2799,16 +2894,47 @@ async fn main() {
                                 };
                             }
                         }
+                        6 => {
+                            if let Some(v) = cmd.value {
+                                let port = (v.round() as i64).clamp(1024, 65535) as u16;
+                                if cfg.cdp_port != port {
+                                    cfg.cdp_port = port;
+                                    reconnect_now = true;
+                                    refresh_rows = true;
+                                }
+                            }
+                        }
+                        9 => {
+                            if let Some(v) = cmd.value {
+                                let port = (v.round() as i64).clamp(1024, 65535) as u16;
+                                if cfg.ws_bridge_port != port {
+                                    cfg.ws_bridge_port = port;
+                                    reconnect_now = true;
+                                    refresh_rows = true;
+                                }
+                            }
+                        }
+                        10 => {
+                            if let Some(t) = cmd.text {
+                                cfg.ws_bridge_token = t.trim().to_string();
+                            }
+                        }
                         _ => {}
                     }
                     save_config(&st.data_dir, &cfg);
-                    st.discord.update_config(cfg, false);
+                    st.discord.update_config(cfg, reconnect_now);
+                    if refresh_rows {
+                        emitter.emit(&BridgeEvent::PluginSettingsRows {
+                            plugin_id: PLUGIN_ID.to_string(),
+                            rows: st.build_plugin_settings_rows(),
+                        });
+                    }
                 }
             }
 
             "trigger_plugin_settings_button" => {
                 match cmd.index {
-                    Some(3) => {
+                    Some(4) => {
                         let cfg = st.discord.config_snapshot();
                         st.discord.update_config(cfg, true);
                         st.discord.reconnect_now();
@@ -2821,10 +2947,38 @@ async fn main() {
                             rows: st.build_plugin_settings_rows(),
                         });
                     }
-                    Some(4) => {
+                    Some(5) => {
                         let cfg = st.discord.config_snapshot();
                         st.discord.update_config(cfg, false);
                         st.discord.trigger_authorize();
+                        emitter.emit(&BridgeEvent::PluginSettingsRows {
+                            plugin_id: PLUGIN_ID.to_string(),
+                            rows: st.build_plugin_settings_rows(),
+                        });
+                    }
+                    Some(7) => {
+                        let cfg = st.discord.config_snapshot();
+                        let port = cfg.cdp_port;
+                        st.discord.update_config(cfg, true);
+                        st.discord.reconnect_now();
+                        emitter.notify(
+                            "Connecting to DevTools Bridge",
+                            &format!("Looking for Vesktop/Electron on 127.0.0.1:{port}…"),
+                        );
+                        emitter.emit(&BridgeEvent::PluginSettingsRows {
+                            plugin_id: PLUGIN_ID.to_string(),
+                            rows: st.build_plugin_settings_rows(),
+                        });
+                    }
+                    Some(11) => {
+                        let cfg = st.discord.config_snapshot();
+                        let port = cfg.ws_bridge_port;
+                        st.discord.update_config(cfg, true);
+                        st.discord.reconnect_now();
+                        emitter.notify(
+                            "BallistaRPC Bridge Restarted",
+                            &format!("Listening on ws://127.0.0.1:{port} for companion plugin."),
+                        );
                         emitter.emit(&BridgeEvent::PluginSettingsRows {
                             plugin_id: PLUGIN_ID.to_string(),
                             rows: st.build_plugin_settings_rows(),
@@ -3167,5 +3321,56 @@ mod tests {
         assert!(url.ends_with("/1f525.png"), "got {url}");
         let url2 = unicode_emoji_to_twemoji_url("❤️").expect("heart emoji");
         assert!(url2.ends_with("/2764.png"), "got {url2}");
+    }
+
+    #[tokio::test]
+    async fn plugin_settings_rows_adapt_cleanly_across_all_three_client_modes() {
+        let tmp = std::env::temp_dir().join(format!("ballista_discord_cfg_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let discord = DiscordClient::start(
+            discord_ipc::DiscordConfig::default(),
+            tmp.clone(),
+            tmp.clone(),
+            ntx,
+        );
+        let plugin = PluginState {
+            plugin_dir: None,
+            data_dir: tmp.clone(),
+            cache_dir: tmp.clone(),
+            assets: AssetBank::new(None),
+            discord: discord.clone(),
+            slots: HashMap::new(),
+            anim_notify: Arc::new(Notify::new()),
+        };
+
+        // Mode 0: Official Discord IPC -> OAuth rows visible, CDP & WS rows hidden
+        let r_off = plugin.build_plugin_settings_rows();
+        assert_eq!(r_off[0].selected, 0);
+        assert!(r_off[1].visible && r_off[2].visible && r_off[5].visible);
+        assert!(!r_off[6].visible && !r_off[9].visible);
+        assert!(r_off[13].visible);
+
+        // Mode 1: Vesktop / Third-Party CDP -> DevTools port visible, OAuth & WS hidden
+        let mut cfg = discord.config_snapshot();
+        cfg.client_mode = ClientMode::ThirdPartyCdp;
+        discord.update_config(cfg.clone(), false);
+        let r_cdp = plugin.build_plugin_settings_rows();
+        assert_eq!(r_cdp[0].selected, 1);
+        assert!(!r_cdp[1].visible && !r_cdp[5].visible);
+        assert!(r_cdp[6].visible && r_cdp[7].visible && r_cdp[8].visible);
+        assert!(!r_cdp[9].visible);
+        assert!(r_cdp[13].visible);
+
+        // Mode 2: Vencord / Equicord BallistaRPC Plugin -> WS port & token visible, OAuth & CDP hidden
+        cfg.client_mode = ClientMode::ThirdPartyPlugin;
+        discord.update_config(cfg, false);
+        let r_ws = plugin.build_plugin_settings_rows();
+        assert_eq!(r_ws[0].selected, 2);
+        assert!(!r_ws[1].visible && !r_ws[6].visible);
+        assert!(r_ws[9].visible && r_ws[10].visible && r_ws[11].visible && r_ws[12].visible);
+        assert!(r_ws[13].visible);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

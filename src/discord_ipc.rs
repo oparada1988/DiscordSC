@@ -15,8 +15,54 @@ const DISCORD_TOKEN_URL: &str = "https://discord.com/api/oauth2/token";
 const HTTP_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientMode {
+    /// Official Discord Desktop (Stable / PTB / Canary / Flatpak / Snap) via native local IPC
+    #[default]
+    OfficialIpc,
+    /// Third-Party Electron Client (Vesktop / Equibop / Legcord / ArmCord) via Chrome DevTools Protocol
+    ThirdPartyCdp,
+    /// Third-Party Client via Vencord / Equicord BallistaRPC Companion Plugin (Local WebSocket server)
+    ThirdPartyPlugin,
+}
+
+impl ClientMode {
+    pub fn as_index(self) -> usize {
+        match self {
+            Self::OfficialIpc => 0,
+            Self::ThirdPartyCdp => 1,
+            Self::ThirdPartyPlugin => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::ThirdPartyCdp,
+            2 => Self::ThirdPartyPlugin,
+            _ => Self::OfficialIpc,
+        }
+    }
+}
+
+fn default_cdp_port() -> u16 {
+    9222
+}
+
+fn default_ws_bridge_port() -> u16 {
+    6469
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscordConfig {
+    #[serde(default)]
+    pub client_mode: ClientMode,
+    #[serde(default = "default_cdp_port")]
+    pub cdp_port: u16,
+    #[serde(default = "default_ws_bridge_port")]
+    pub ws_bridge_port: u16,
+    #[serde(default)]
+    pub ws_bridge_token: String,
     #[serde(default)]
     pub client_id: String,
     #[serde(default)]
@@ -36,6 +82,10 @@ fn default_redirect_uri() -> String {
 impl Default for DiscordConfig {
     fn default() -> Self {
         Self {
+            client_mode: ClientMode::OfficialIpc,
+            cdp_port: default_cdp_port(),
+            ws_bridge_port: default_ws_bridge_port(),
+            ws_bridge_token: String::new(),
             client_id: String::new(),
             client_secret: String::new(),
             redirect_uri: default_redirect_uri(),
@@ -124,6 +174,7 @@ pub struct DiscordState {
     pub authenticated: bool,
     pub authorizing: bool,
     pub status_message: String,
+    pub client_label: String,
     pub user: DiscordUser,
     pub mute: bool,
     pub deaf: bool,
@@ -151,6 +202,7 @@ impl Default for DiscordState {
             authenticated: false,
             authorizing: false,
             status_message: "Waiting for Discord desktop client…".to_string(),
+            client_label: "Discord IPC".to_string(),
             user: DiscordUser::default(),
             mute: false,
             deaf: false,
@@ -260,7 +312,7 @@ pub enum DiscordNotification {
     },
 }
 
-enum IpcAction {
+pub(crate) enum IpcAction {
     Reconnect,
     AuthorizeNow,
     SendRaw {
@@ -280,7 +332,7 @@ enum IpcAction {
 }
 
 #[derive(Debug, Clone)]
-enum PendingKind {
+pub(crate) enum PendingKind {
     Ignore,
     Authenticate { allow_fallback: bool },
     Authorize { manual: bool },
@@ -330,9 +382,28 @@ impl DiscordClient {
         let stats = load_server_stats(&data_dir);
         initial_state.server_unreads = stats.unreads;
         initial_state.server_online = stats.online;
-        if config.client_id.trim().is_empty() {
-            initial_state.status_message =
-                "Enter your Discord Developer Client ID & Secret below, then click Authorize.".into();
+        match config.client_mode {
+            ClientMode::OfficialIpc => {
+                if config.client_id.trim().is_empty() {
+                    initial_state.status_message =
+                        "Enter your Discord Developer Client ID & Secret below, then click Authorize."
+                            .into();
+                }
+            }
+            ClientMode::ThirdPartyCdp => {
+                initial_state.client_label = "Vesktop / Third-Party (CDP)".into();
+                initial_state.status_message = format!(
+                    "Waiting for Vesktop/Electron DevTools on 127.0.0.1:{}…",
+                    config.cdp_port
+                );
+            }
+            ClientMode::ThirdPartyPlugin => {
+                initial_state.client_label = "BallistaRPC Plugin".into();
+                initial_state.status_message = format!(
+                    "Listening on ws://127.0.0.1:{} · Waiting for BallistaRPC plugin…",
+                    config.ws_bridge_port
+                );
+            }
         }
 
         let state = Arc::new(RwLock::new(initial_state));
@@ -367,6 +438,22 @@ impl DiscordClient {
 
     pub fn config_snapshot(&self) -> DiscordConfig {
         self.config.read().unwrap().clone()
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    pub(crate) fn emit_notif(&self, notif: DiscordNotification) {
+        let _ = self.notif_tx.send(notif);
+    }
+
+    pub(crate) async fn wake_notified(&self) {
+        self.wake_notify.notified().await;
     }
 
     pub fn update_config(&self, new_cfg: DiscordConfig, reconnect: bool) {
@@ -713,6 +800,42 @@ impl DiscordClient {
 
         loop {
             let cfg = self.config_snapshot();
+            match cfg.client_mode {
+                ClientMode::ThirdPartyCdp => {
+                    crate::third_party_bridge::run_cdp_cycle(self, &mut action_rx, cfg.cdp_port)
+                        .await;
+                    tokio::select! {
+                        _ = self.wake_notify.notified() => {}
+                        maybe = action_rx.recv() => {
+                            if maybe.is_none() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    continue;
+                }
+                ClientMode::ThirdPartyPlugin => {
+                    crate::third_party_bridge::run_ws_plugin_server(
+                        self,
+                        &mut action_rx,
+                        cfg.ws_bridge_port,
+                    )
+                    .await;
+                    tokio::select! {
+                        _ = self.wake_notify.notified() => {}
+                        maybe = action_rx.recv() => {
+                            if maybe.is_none() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                    continue;
+                }
+                ClientMode::OfficialIpc => {}
+            }
+
             if cfg.client_id.trim().is_empty() {
                 {
                     let mut st = self.state.write().unwrap();
@@ -1102,6 +1225,7 @@ impl DiscordClient {
                                 let mut st = self.state.write().unwrap();
                                 st.authenticated = true;
                                 st.authorizing = false;
+                                st.client_label = "Discord IPC".into();
                                 if let Some(u) = data.get("user") {
                                     st.user = parse_user(u);
                                 }
@@ -2427,6 +2551,7 @@ fn try_import_legacy_discordsc_config() -> Option<DiscordConfig> {
             redirect_uri,
             access_token,
             refresh_token,
+            ..Default::default()
         });
     }
     None

@@ -63,6 +63,9 @@ jobs:
             mkdir -p pkg/com_oparada_BallistaDiscord/assets/animations
             cp assets/animations/*.gif pkg/com_oparada_BallistaDiscord/assets/animations/
           fi
+          if [ -d "companions" ]; then
+            cp -r companions pkg/com_oparada_BallistaDiscord/
+          fi
           (cd pkg && zip -r "../Ballista-Discord-v${VERSION}.zip" com_oparada_BallistaDiscord)
 
       - name: Upload Release Asset
