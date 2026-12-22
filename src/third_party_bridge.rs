@@ -31,22 +31,11 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     } catch (_) {}
   }
 
-  function acquireWebpack() {
-    if (window.Vencord && window.Vencord.Webpack) {
-      const W = window.Vencord.Webpack;
-      return {
-        findStore: (name) => {
-          try { return W.findStore ? W.findStore(name) : W.findByProps?.(name); } catch (_) { return null; }
-        },
-        findByProps: (...props) => {
-          try { return W.findByProps ? W.findByProps(...props) : null; } catch (_) { return null; }
-        },
-        common: W.Common || {},
-        isVencord: true,
-      };
-    }
+  function emitLog(level, message) {
+    emit({ type: "bridge_log", level: String(level || "info"), message: String(message || "") });
+  }
 
-    // Universal fallback: extract webpack require cache from webpackChunkdiscord_app
+  function scanWebpackChunk() {
     let wpRequire = null;
     try {
       const chunk = window.webpackChunkdiscord_app;
@@ -58,60 +47,143 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     } catch (_) {}
 
     const modules = [];
+    const seen = new Set();
+    const pushMod = (m) => {
+      if (!m || (typeof m !== "object" && typeof m !== "function")) return;
+      if (seen.has(m)) return;
+      seen.add(m);
+      modules.push(m);
+    };
+
     if (wpRequire && wpRequire.c) {
       for (const k of Object.keys(wpRequire.c)) {
-        const exp = wpRequire.c[k]?.exports;
+        let exp = null;
+        try { exp = wpRequire.c[k]?.exports; } catch (_) { continue; }
         if (!exp) continue;
-        if (typeof exp === "object" || typeof exp === "function") modules.push(exp);
-        if (exp.default && (typeof exp.default === "object" || typeof exp.default === "function")) {
-          modules.push(exp.default);
+        pushMod(exp);
+        if (typeof exp === "object") {
+          try {
+            for (const key of Object.keys(exp)) {
+              let sub = null;
+              try { sub = exp[key]; } catch (_) { continue; }
+              if (sub && (typeof sub === "object" || typeof sub === "function")) {
+                pushMod(sub);
+              }
+            }
+          } catch (_) {}
         }
-        if (exp.Z && (typeof exp.Z === "object" || typeof exp.Z === "function")) modules.push(exp.Z);
-        if (exp.ZP && (typeof exp.ZP === "object" || typeof exp.ZP === "function")) modules.push(exp.ZP);
       }
     }
+    return modules;
+  }
+
+  let cachedChunkModules = null;
+  function getChunkModules(forceRescan) {
+    if (forceRescan || !cachedChunkModules || cachedChunkModules.length === 0) {
+      cachedChunkModules = scanWebpackChunk();
+    }
+    return cachedChunkModules;
+  }
+
+  function createWebpackHelper() {
+    const hasVencord = Boolean(window.Vencord && window.Vencord.Webpack);
+    const W = hasVencord ? window.Vencord.Webpack : null;
+
+    const findStore = (name, forceRescan) => {
+      if (W) {
+        try {
+          const s = W.findStore ? W.findStore(name) : null;
+          if (s) return s;
+        } catch (_) {}
+      }
+      const mods = getChunkModules(forceRescan);
+      for (const m of mods) {
+        try {
+          if (m && typeof m.getName === "function" && m.getName() === name) return m;
+          if (m && m._dispatchToken && m.constructor && m.constructor.displayName === name) return m;
+        } catch (_) {}
+      }
+      return null;
+    };
+
+    const findByProps = (props, forceRescan) => {
+      if (W && typeof W.findByProps === "function") {
+        try {
+          const hit = W.findByProps(...props);
+          if (hit) return hit;
+        } catch (_) {}
+      }
+      const mods = getChunkModules(forceRescan);
+      for (const m of mods) {
+        try {
+          if (m && props.every((p) => m[p] !== undefined)) return m;
+        } catch (_) {}
+      }
+      return null;
+    };
 
     return {
-      findStore: (name) => {
-        for (const m of modules) {
-          try {
-            if (m && typeof m.getName === "function" && m.getName() === name) return m;
-            if (m && m._dispatchToken && m.constructor && m.constructor.displayName === name) return m;
-          } catch (_) {}
-        }
-        return null;
-      },
-      findByProps: (...props) => {
-        for (const m of modules) {
-          try {
-            if (m && props.every((p) => m[p] !== undefined)) return m;
-          } catch (_) {}
-        }
-        return null;
-      },
-      common: {},
-      isVencord: false,
+      findStore,
+      findByProps,
+      common: (W && W.Common) || {},
+      isVencord: hasVencord,
     };
   }
 
-  let wp = acquireWebpack();
-  let FluxDispatcher = wp.common.FluxDispatcher || wp.findByProps("dispatch", "subscribe", "unsubscribe");
-  let MediaEngineStore = wp.findStore("MediaEngineStore") || wp.findByProps("isSelfMute", "isSelfDeaf", "getInputVolume");
-  let MediaEngineActions = wp.findByProps("toggleSelfMute", "toggleSelfDeaf", "setInputVolume");
-  let UserStore = wp.common.UserStore || wp.findStore("UserStore") || wp.findByProps("getCurrentUser", "getUser");
-  let GuildStore = wp.common.GuildStore || wp.findStore("GuildStore") || wp.findByProps("getGuilds", "getGuild");
-  let ChannelStore = wp.common.ChannelStore || wp.findStore("ChannelStore") || wp.findByProps("getChannel", "getMutableBasicGuildChannelsForGuild");
-  let GuildChannelStore = wp.findStore("GuildChannelStore") || wp.findByProps("getChannels");
-  let SelectedChannelStore = wp.common.SelectedChannelStore || wp.findStore("SelectedChannelStore") || wp.findByProps("getVoiceChannelId", "getChannelId");
-  let VoiceStateStore = wp.common.VoiceStateStore || wp.findStore("VoiceStateStore") || wp.findByProps("getVoiceStatesForChannel");
-  let GuildMemberStore = wp.common.GuildMemberStore || wp.findStore("GuildMemberStore") || wp.findByProps("getNick");
-  let SpeakingStore = wp.findStore("SpeakingStore") || wp.findByProps("isSpeaking");
-  let ReadStateStore = wp.findStore("ReadStateStore") || wp.findByProps("getMentionCount", "hasUnread");
-  let SoundboardStore = wp.findStore("SoundboardStore") || wp.findByProps("getSoundsForGuild");
-  let SoundboardActions = wp.findByProps("playSound") || wp.findByProps("maybeFetchSoundboardSounds");
-  let ChannelActions = wp.findByProps("selectVoiceChannel", "selectChannel");
-  let NavigationRouter = wp.common.NavigationRouter || wp.findByProps("transitionTo", "transitionToGuild");
-  let RestAPI = wp.common.RestAPI || wp.findByProps("get", "post", "patch", "del");
+  const wp = createWebpackHelper();
+  let FluxDispatcher = null;
+  let MediaEngineStore = null;
+  let ToggleSelfMuteMod = null;
+  let ToggleSelfDeafMod = null;
+  let SetModeMod = null;
+  let SetInputVolMod = null;
+  let SetOutputVolMod = null;
+  let SetLocalVolMod = null;
+  let ToggleLocalMuteMod = null;
+  let UserStore = null;
+  let GuildStore = null;
+  let ChannelStore = null;
+  let GuildChannelStore = null;
+  let SelectedChannelStore = null;
+  let VoiceStateStore = null;
+  let GuildMemberStore = null;
+  let SpeakingStore = null;
+  let ReadStateStore = null;
+  let SoundboardStore = null;
+  let SoundboardActions = null;
+  let VoiceChannelMod = null;
+  let TextChannelMod = null;
+  let NavigationRouter = null;
+  let RestAPI = null;
+
+  function resolveModules(forceRescan) {
+    if (!FluxDispatcher) FluxDispatcher = wp.common.FluxDispatcher || wp.findByProps(["dispatch", "subscribe"], forceRescan);
+    if (!MediaEngineStore) MediaEngineStore = wp.findStore("MediaEngineStore", forceRescan) || wp.findByProps(["isSelfMute", "isSelfDeaf"], forceRescan);
+    if (!ToggleSelfMuteMod) ToggleSelfMuteMod = wp.findByProps(["toggleSelfMute"], forceRescan);
+    if (!ToggleSelfDeafMod) ToggleSelfDeafMod = wp.findByProps(["toggleSelfDeaf"], forceRescan);
+    if (!SetModeMod) SetModeMod = wp.findByProps(["setMode", "setInputVolume"], forceRescan) || wp.findByProps(["setMode"], forceRescan);
+    if (!SetInputVolMod) SetInputVolMod = wp.findByProps(["setInputVolume"], forceRescan);
+    if (!SetOutputVolMod) SetOutputVolMod = wp.findByProps(["setOutputVolume"], forceRescan);
+    if (!SetLocalVolMod) SetLocalVolMod = wp.findByProps(["setLocalVolume"], forceRescan);
+    if (!ToggleLocalMuteMod) ToggleLocalMuteMod = wp.findByProps(["toggleLocalMute"], forceRescan);
+    if (!UserStore) UserStore = wp.common.UserStore || wp.findStore("UserStore", forceRescan) || wp.findByProps(["getCurrentUser", "getUser"], forceRescan);
+    if (!GuildStore) GuildStore = wp.common.GuildStore || wp.findStore("GuildStore", forceRescan) || wp.findByProps(["getGuilds", "getGuild"], forceRescan);
+    if (!ChannelStore) ChannelStore = wp.common.ChannelStore || wp.findStore("ChannelStore", forceRescan) || wp.findByProps(["getChannel"], forceRescan);
+    if (!GuildChannelStore) GuildChannelStore = wp.findStore("GuildChannelStore", forceRescan) || wp.findByProps(["getChannels", "getDefaultChannel"], forceRescan);
+    if (!SelectedChannelStore) SelectedChannelStore = wp.common.SelectedChannelStore || wp.findStore("SelectedChannelStore", forceRescan) || wp.findByProps(["getVoiceChannelId", "getChannelId"], forceRescan);
+    if (!VoiceStateStore) VoiceStateStore = wp.common.VoiceStateStore || wp.findStore("VoiceStateStore", forceRescan) || wp.findByProps(["getVoiceStatesForChannel"], forceRescan);
+    if (!GuildMemberStore) GuildMemberStore = wp.common.GuildMemberStore || wp.findStore("GuildMemberStore", forceRescan) || wp.findByProps(["getNick"], forceRescan);
+    if (!SpeakingStore) SpeakingStore = wp.findStore("SpeakingStore", forceRescan) || wp.findByProps(["isSpeaking"], forceRescan);
+    if (!ReadStateStore) ReadStateStore = wp.findStore("ReadStateStore", forceRescan) || wp.findByProps(["getMentionCount", "hasUnread"], forceRescan);
+    if (!SoundboardStore) SoundboardStore = wp.findStore("SoundboardStore", forceRescan) || wp.findByProps(["getSoundsForGuild"], forceRescan);
+    if (!SoundboardActions) SoundboardActions = wp.findByProps(["maybeFetchSoundboardSounds"], forceRescan) || wp.findByProps(["playSound"], forceRescan);
+    if (!VoiceChannelMod) VoiceChannelMod = wp.findByProps(["selectVoiceChannel"], forceRescan);
+    if (!TextChannelMod) TextChannelMod = wp.findByProps(["selectChannel"], forceRescan);
+    if (!NavigationRouter) NavigationRouter = wp.common.NavigationRouter || wp.findByProps(["transitionTo"], forceRescan);
+    if (!RestAPI) RestAPI = wp.common.RestAPI || wp.findByProps(["get", "post", "patch"], forceRescan);
+  }
+
+  resolveModules(false);
 
   function buildUser(u) {
     if (!u) return { id: "", username: "", global_name: "", avatar: null };
@@ -298,6 +370,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   }
 
   function emitSnapshot() {
+    resolveModules(false);
     const me = buildUser(UserStore?.getCurrentUser?.());
     const voice = buildVoiceSettings();
     const guilds = buildGuilds();
@@ -309,6 +382,10 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       if (st.unreads > 0) server_unreads[g.id] = st.unreads;
       if (st.online > 0) server_online[g.id] = st.online;
     }
+    emitLog(
+      "info",
+      `snapshot vencord=${wp.isVencord} user=${me.username || "none"} guilds=${guilds.length} mods={disp:${Boolean(FluxDispatcher)},media:${Boolean(MediaEngineStore)},mute:${Boolean(ToggleSelfMuteMod)},deaf:${Boolean(ToggleSelfDeafMod)},inVol:${Boolean(SetInputVolMod)},outVol:${Boolean(SetOutputVolMod)},vc:${Boolean(VoiceChannelMod)},nav:${Boolean(NavigationRouter)},rest:${Boolean(RestAPI)}}`
+    );
     emit({
       type: "state_snapshot",
       client: wp.isVencord ? "Vesktop / Vencord (CDP)" : "Discord Web / Electron (CDP)",
@@ -369,7 +446,9 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   };
   const onGuildListChange = () => emit({ type: "guilds", guilds: buildGuilds() });
 
-  if (FluxDispatcher && typeof FluxDispatcher.subscribe === "function") {
+  let subscribed = false;
+  function ensureSubscribed() {
+    if (subscribed || !FluxDispatcher || typeof FluxDispatcher.subscribe !== "function") return;
     const subs = [
       ["AUDIO_TOGGLE_SELF_MUTE", onVoiceChange],
       ["AUDIO_TOGGLE_SELF_DEAF", onVoiceChange],
@@ -392,54 +471,93 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
         handlers[evName] = fn;
       } catch (_) {}
     }
+    subscribed = true;
   }
+  ensureSubscribed();
 
   window.__ballistaDiscordCmd = function(cmd) {
     try {
       if (!cmd || typeof cmd !== "object") return;
+      if (!ToggleSelfMuteMod || !VoiceChannelMod || !FluxDispatcher || !MediaEngineStore) {
+        resolveModules(true);
+      }
+      ensureSubscribed();
       switch (cmd.type) {
         case "set_voice_mute": {
-          const cur = Boolean(MediaEngineStore?.isSelfMute?.());
-          if (cur !== Boolean(cmd.mute) && MediaEngineActions?.toggleSelfMute) {
-            MediaEngineActions.toggleSelfMute();
+          const desired = Boolean(cmd.mute);
+          const hasState = typeof MediaEngineStore?.isSelfMute === "function";
+          const cur = hasState ? Boolean(MediaEngineStore.isSelfMute()) : !desired;
+          if (cur !== desired) {
+            if (typeof ToggleSelfMuteMod?.toggleSelfMute === "function") {
+              ToggleSelfMuteMod.toggleSelfMute();
+            } else if (typeof FluxDispatcher?.dispatch === "function") {
+              FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_MUTE", context: "default", playSoundEffect: true });
+            } else {
+              emitLog("warn", "set_voice_mute failed: neither toggleSelfMute nor FluxDispatcher resolved");
+            }
           }
-          setTimeout(onVoiceChange, 40);
+          setTimeout(onVoiceChange, 60);
           break;
         }
         case "set_voice_deaf": {
-          const cur = Boolean(MediaEngineStore?.isSelfDeaf?.());
-          if (cur !== Boolean(cmd.deaf) && MediaEngineActions?.toggleSelfDeaf) {
-            MediaEngineActions.toggleSelfDeaf();
+          const desired = Boolean(cmd.deaf);
+          const hasState = typeof MediaEngineStore?.isSelfDeaf === "function";
+          const cur = hasState ? Boolean(MediaEngineStore.isSelfDeaf()) : !desired;
+          if (cur !== desired) {
+            if (typeof ToggleSelfDeafMod?.toggleSelfDeaf === "function") {
+              ToggleSelfDeafMod.toggleSelfDeaf();
+            } else if (typeof FluxDispatcher?.dispatch === "function") {
+              FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_DEAF", context: "default", playSoundEffect: true });
+            } else {
+              emitLog("warn", "set_voice_deaf failed: neither toggleSelfDeaf nor FluxDispatcher resolved");
+            }
           }
-          setTimeout(onVoiceChange, 40);
+          setTimeout(onVoiceChange, 60);
           break;
         }
         case "set_voice_input_mode": {
-          if (MediaEngineActions?.setMode) {
-            const opts = MediaEngineStore?.getModeOptions?.() || {};
-            MediaEngineActions.setMode(String(cmd.mode || "VOICE_ACTIVITY"), opts);
+          const mode = String(cmd.mode || "VOICE_ACTIVITY");
+          const opts = MediaEngineStore?.getModeOptions?.() || {};
+          if (typeof SetModeMod?.setMode === "function") {
+            SetModeMod.setMode(mode, opts);
+          } else if (typeof FluxDispatcher?.dispatch === "function") {
+            FluxDispatcher.dispatch({ type: "AUDIO_SET_MODE", context: "default", mode, options: opts });
+          } else {
+            emitLog("warn", "set_voice_input_mode failed: setMode & FluxDispatcher unresolved");
           }
-          setTimeout(onVoiceChange, 40);
+          setTimeout(onVoiceChange, 60);
           break;
         }
         case "set_input_volume": {
-          if (MediaEngineActions?.setInputVolume) {
-            MediaEngineActions.setInputVolume(Number(cmd.volume ?? 100));
+          const vol = Number(cmd.volume ?? 100);
+          if (typeof SetInputVolMod?.setInputVolume === "function") {
+            SetInputVolMod.setInputVolume(vol);
+          } else if (typeof FluxDispatcher?.dispatch === "function") {
+            FluxDispatcher.dispatch({ type: "AUDIO_SET_INPUT_VOLUME", volume: vol });
+          } else {
+            emitLog("warn", "set_input_volume failed: setInputVolume & FluxDispatcher unresolved");
           }
-          setTimeout(onVoiceChange, 40);
+          setTimeout(onVoiceChange, 60);
           break;
         }
         case "set_output_volume": {
-          if (MediaEngineActions?.setOutputVolume) {
-            MediaEngineActions.setOutputVolume(Number(cmd.volume ?? 100));
+          const vol = Number(cmd.volume ?? 100);
+          if (typeof SetOutputVolMod?.setOutputVolume === "function") {
+            SetOutputVolMod.setOutputVolume(vol);
+          } else if (typeof FluxDispatcher?.dispatch === "function") {
+            FluxDispatcher.dispatch({ type: "AUDIO_SET_OUTPUT_VOLUME", volume: vol });
+          } else {
+            emitLog("warn", "set_output_volume failed: setOutputVolume & FluxDispatcher unresolved");
           }
-          setTimeout(onVoiceChange, 40);
+          setTimeout(onVoiceChange, 60);
           break;
         }
         case "select_voice_channel": {
           const cid = cmd.channel_id ? String(cmd.channel_id) : null;
-          if (ChannelActions?.selectVoiceChannel) {
-            ChannelActions.selectVoiceChannel(cid);
+          if (typeof VoiceChannelMod?.selectVoiceChannel === "function") {
+            VoiceChannelMod.selectVoiceChannel(cid);
+          } else {
+            emitLog("warn", "select_voice_channel failed: selectVoiceChannel unresolved");
           }
           setTimeout(onVoiceChannelChange, 120);
           break;
@@ -449,26 +567,38 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
           if (!cid) break;
           const ch = ChannelStore?.getChannel?.(cid);
           const gid = ch?.guild_id ? String(ch.guild_id) : "@me";
-          if (NavigationRouter?.transitionTo) {
+          if (typeof NavigationRouter?.transitionTo === "function") {
             NavigationRouter.transitionTo(`/channels/${gid}/${cid}`);
-          } else if (ChannelActions?.selectChannel) {
-            ChannelActions.selectChannel({ guildId: gid === "@me" ? null : gid, channelId: cid });
+          } else if (typeof TextChannelMod?.selectChannel === "function") {
+            TextChannelMod.selectChannel({ guildId: gid === "@me" ? null : gid, channelId: cid });
+          } else {
+            emitLog("warn", "select_text_channel failed: transitionTo & selectChannel unresolved");
           }
           break;
         }
         case "set_user_voice_settings": {
           const uid = String(cmd.user_id || "");
           if (!uid) break;
-          if (cmd.volume !== undefined && cmd.volume !== null && MediaEngineActions?.setLocalVolume) {
-            MediaEngineActions.setLocalVolume(uid, Number(cmd.volume), "default");
-          }
-          if (cmd.mute !== undefined && cmd.mute !== null && MediaEngineActions?.toggleLocalMute) {
-            const cur = Boolean(MediaEngineStore?.isLocalMute?.(uid));
-            if (cur !== Boolean(cmd.mute)) {
-              MediaEngineActions.toggleLocalMute(uid, "default");
+          if (cmd.volume !== undefined && cmd.volume !== null) {
+            const v = Number(cmd.volume);
+            if (typeof SetLocalVolMod?.setLocalVolume === "function") {
+              SetLocalVolMod.setLocalVolume(uid, v, "default");
+            } else if (typeof FluxDispatcher?.dispatch === "function") {
+              FluxDispatcher.dispatch({ type: "AUDIO_SET_LOCAL_VOLUME", userId: uid, volume: v, context: "default" });
             }
           }
-          setTimeout(onVoiceChannelChange, 50);
+          if (cmd.mute !== undefined && cmd.mute !== null) {
+            const desiredMute = Boolean(cmd.mute);
+            const cur = Boolean(MediaEngineStore?.isLocalMute?.(uid));
+            if (cur !== desiredMute) {
+              if (typeof ToggleLocalMuteMod?.toggleLocalMute === "function") {
+                ToggleLocalMuteMod.toggleLocalMute(uid, "default");
+              } else if (typeof FluxDispatcher?.dispatch === "function") {
+                FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_LOCAL_MUTE", userId: uid, context: "default" });
+              }
+            }
+          }
+          setTimeout(onVoiceChannelChange, 60);
           break;
         }
         case "fetch_guild_channels": {
@@ -514,6 +644,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
               emit({ type: "soundboard_result", slot, ok: false, label: String(msg).slice(0, 22) });
             });
           } else {
+            emitLog("warn", "play_soundboard failed: RestAPI.post unresolved");
             emit({ type: "soundboard_result", slot, ok: false, label: "Unavailable" });
           }
           break;
@@ -525,7 +656,9 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
           break;
         }
       }
-    } catch (_) {}
+    } catch (err) {
+      emitLog("warn", `cmd ${cmd?.type} threw: ${err?.message || err}`);
+    }
   };
 
   window.__ballistaDiscordCleanup = function() {
@@ -1167,6 +1300,20 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
             client.emit_notif(DiscordNotification::SoundboardFeedback { slot, ok, label });
         }
 
+        "bridge_log" => {
+            let lvl = msg
+                .get("level")
+                .and_then(|x| x.as_str())
+                .unwrap_or("info");
+            let text = msg
+                .get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if !text.is_empty() {
+                eprintln!("[ballista-discord] [bridge:{lvl}] {text}");
+            }
+        }
+
         _ => {}
     }
 }
@@ -1324,6 +1471,12 @@ pub async fn run_cdp_cycle(
                 match ws_item {
                     Some(Ok(WsMessage::Text(txt))) => {
                         if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if let Some(exc) = v
+                                .get("result")
+                                .and_then(|r| r.get("exceptionDetails"))
+                            {
+                                eprintln!("[ballista-discord] [cdp-eval-error] {exc}");
+                            }
                             if v.get("method").and_then(|m| m.as_str()) == Some("Runtime.bindingCalled") {
                                 let name = v
                                     .get("params")

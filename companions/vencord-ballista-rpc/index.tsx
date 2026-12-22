@@ -37,8 +37,15 @@ const SpeakingStore = findStoreLazy("SpeakingStore");
 const ReadStateStore = findStoreLazy("ReadStateStore");
 const SoundboardStore = findStoreLazy("SoundboardStore");
 
-const MediaEngineActions = findByPropsLazy("toggleSelfMute", "toggleSelfDeaf", "setInputVolume");
-const ChannelActions = findByPropsLazy("selectVoiceChannel", "selectChannel");
+const ToggleSelfMuteMod = findByPropsLazy("toggleSelfMute");
+const ToggleSelfDeafMod = findByPropsLazy("toggleSelfDeaf");
+const SetModeMod = findByPropsLazy("setMode");
+const SetInputVolMod = findByPropsLazy("setInputVolume");
+const SetOutputVolMod = findByPropsLazy("setOutputVolume");
+const SetLocalVolMod = findByPropsLazy("setLocalVolume");
+const ToggleLocalMuteMod = findByPropsLazy("toggleLocalMute");
+const VoiceChannelMod = findByPropsLazy("selectVoiceChannel");
+const TextChannelMod = findByPropsLazy("selectChannel");
 const SoundboardActions = findByPropsLazy("maybeFetchSoundboardSounds");
 
 const settings = definePluginSettings({
@@ -247,35 +254,64 @@ function handleCommand(cmd: any) {
     if (!cmd || typeof cmd !== "object") return;
     switch (cmd.type) {
         case "set_voice_mute": {
+            const desired = Boolean(cmd.mute);
             const cur = Boolean(MediaEngineStore?.isSelfMute?.());
-            if (cur !== Boolean(cmd.mute)) MediaEngineActions?.toggleSelfMute?.();
-            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 40);
+            if (cur !== desired) {
+                if (typeof ToggleSelfMuteMod?.toggleSelfMute === "function") {
+                    ToggleSelfMuteMod.toggleSelfMute();
+                } else {
+                    FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_MUTE", context: "default", playSoundEffect: true });
+                }
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 60);
             break;
         }
         case "set_voice_deaf": {
+            const desired = Boolean(cmd.deaf);
             const cur = Boolean(MediaEngineStore?.isSelfDeaf?.());
-            if (cur !== Boolean(cmd.deaf)) MediaEngineActions?.toggleSelfDeaf?.();
-            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 40);
+            if (cur !== desired) {
+                if (typeof ToggleSelfDeafMod?.toggleSelfDeaf === "function") {
+                    ToggleSelfDeafMod.toggleSelfDeaf();
+                } else {
+                    FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_SELF_DEAF", context: "default", playSoundEffect: true });
+                }
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 60);
             break;
         }
         case "set_voice_input_mode": {
+            const mode = String(cmd.mode || "VOICE_ACTIVITY");
             const opts = MediaEngineStore?.getModeOptions?.() ?? {};
-            MediaEngineActions?.setMode?.(String(cmd.mode || "VOICE_ACTIVITY"), opts);
-            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 40);
+            if (typeof SetModeMod?.setMode === "function") {
+                SetModeMod.setMode(mode, opts);
+            } else {
+                FluxDispatcher.dispatch({ type: "AUDIO_SET_MODE", context: "default", mode, options: opts });
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 60);
             break;
         }
         case "set_input_volume": {
-            MediaEngineActions?.setInputVolume?.(Number(cmd.volume ?? 100));
-            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 40);
+            const vol = Number(cmd.volume ?? 100);
+            if (typeof SetInputVolMod?.setInputVolume === "function") {
+                SetInputVolMod.setInputVolume(vol);
+            } else {
+                FluxDispatcher.dispatch({ type: "AUDIO_SET_INPUT_VOLUME", volume: vol });
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 60);
             break;
         }
         case "set_output_volume": {
-            MediaEngineActions?.setOutputVolume?.(Number(cmd.volume ?? 100));
-            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 40);
+            const vol = Number(cmd.volume ?? 100);
+            if (typeof SetOutputVolMod?.setOutputVolume === "function") {
+                SetOutputVolMod.setOutputVolume(vol);
+            } else {
+                FluxDispatcher.dispatch({ type: "AUDIO_SET_OUTPUT_VOLUME", volume: vol });
+            }
+            setTimeout(() => send({ type: "voice_settings", ...buildVoiceSettings() }), 60);
             break;
         }
         case "select_voice_channel": {
-            ChannelActions?.selectVoiceChannel?.(cmd.channel_id ? String(cmd.channel_id) : null);
+            VoiceChannelMod?.selectVoiceChannel?.(cmd.channel_id ? String(cmd.channel_id) : null);
             setTimeout(() => send({ type: "voice_channel", ...buildActiveVoice() }), 120);
             break;
         }
@@ -284,22 +320,35 @@ function handleCommand(cmd: any) {
             if (!cid) break;
             const ch = ChannelStore?.getChannel?.(cid);
             const gid = ch?.guild_id ? String(ch.guild_id) : "@me";
-            NavigationRouter?.transitionTo?.(`/channels/${gid}/${cid}`);
+            if (typeof NavigationRouter?.transitionTo === "function") {
+                NavigationRouter.transitionTo(`/channels/${gid}/${cid}`);
+            } else {
+                TextChannelMod?.selectChannel?.({ guildId: gid === "@me" ? null : gid, channelId: cid });
+            }
             break;
         }
         case "set_user_voice_settings": {
             const uid = String(cmd.user_id || "");
             if (!uid) break;
             if (cmd.volume !== undefined && cmd.volume !== null) {
-                MediaEngineActions?.setLocalVolume?.(uid, Number(cmd.volume), "default");
+                const v = Number(cmd.volume);
+                if (typeof SetLocalVolMod?.setLocalVolume === "function") {
+                    SetLocalVolMod.setLocalVolume(uid, v, "default");
+                } else {
+                    FluxDispatcher.dispatch({ type: "AUDIO_SET_LOCAL_VOLUME", userId: uid, volume: v, context: "default" });
+                }
             }
             if (cmd.mute !== undefined && cmd.mute !== null) {
                 const cur = Boolean(MediaEngineStore?.isLocalMute?.(uid));
                 if (cur !== Boolean(cmd.mute)) {
-                    MediaEngineActions?.toggleLocalMute?.(uid, "default");
+                    if (typeof ToggleLocalMuteMod?.toggleLocalMute === "function") {
+                        ToggleLocalMuteMod.toggleLocalMute(uid, "default");
+                    } else {
+                        FluxDispatcher.dispatch({ type: "AUDIO_TOGGLE_LOCAL_MUTE", userId: uid, context: "default" });
+                    }
                 }
             }
-            setTimeout(() => send({ type: "voice_channel", ...buildActiveVoice() }), 50);
+            setTimeout(() => send({ type: "voice_channel", ...buildActiveVoice() }), 60);
             break;
         }
         case "fetch_guild_channels": {
