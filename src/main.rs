@@ -654,6 +654,11 @@ impl PluginState {
                 r1.subtitle = "Show selected server icon behind member count & unread badges".into();
                 r1.active = inst.get_bool("use_server_icon", true);
                 rows.push(r1);
+
+                let mut r2 = BridgeConfigRow::new(2, "SwitchRow", "Include Unread Channels");
+                r2.subtitle = "Count unmuted unread channels in addition to @mentions".into();
+                r2.active = inst.get_bool("count_unread_channels", false);
+                rows.push(r2);
             }
 
             "NotificationAction" => {
@@ -1226,19 +1231,26 @@ impl PluginState {
             "ServerStatusAction" => {
                 let gid = inst_ro.get_str("guild_id", "");
                 let use_icon = inst_ro.get_bool("use_server_icon", true);
+                let count_unread_chs = inst_ro.get_bool("count_unread_channels", false);
                 let icon_path = if online && use_icon && !gid.is_empty() {
                     self.discord.cached_guild_icon_path(&gid)
                 } else {
                     None
                 };
-                let unreads = st.server_unreads.get(&gid).copied().unwrap_or(0);
+                let mentions = st.server_unreads.get(&gid).copied().unwrap_or(0);
+                let unread_chs = if count_unread_chs {
+                    st.server_unread_channels.get(&gid).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let badge_count = mentions.saturating_add(unread_chs);
                 let online_cnt = st.server_online.get(&gid).copied().unwrap_or(0);
                 render_server_status_key(
                     &self.assets,
                     online,
                     !gid.is_empty(),
                     icon_path.as_deref(),
-                    unreads,
+                    badge_count,
                     online_cnt,
                     clip,
                     eff,
@@ -1534,42 +1546,68 @@ impl PluginState {
                 let gid = inst.get_str("guild_id", "");
                 let sid = inst.get_str("sound_id", "");
                 let has_meta = st.find_sound(&gid, &sid).is_some();
-                format!("{base}|{gid}|{sid}|{has_meta}|{}", st.soundboard_rpc_unsupported)
+                let has_icon = !sid.is_empty() && self.discord.has_cached_asset("soundboard_icons", &sid);
+                format!("{base}|{gid}|{sid}|{has_meta}|{has_icon}|{}", st.soundboard_rpc_unsupported)
             }
-            "VoiceChannelAction" => format!(
-                "{base}|{}|{}|{}|{}|{:?}",
-                inst.get_str("guild_id", ""),
-                inst.get_str("channel_id", ""),
-                inst.get_bool("use_server_icon", false),
-                inst.voice_dial_cursor,
-                st.active_voice_channel_id,
-            ),
-            "TextChannelAction" => format!(
-                "{base}|{}|{}|{}",
-                inst.get_str("guild_id", ""),
-                inst.get_str("channel_id", ""),
-                inst.get_bool("use_server_icon", false),
-            ),
+            "VoiceChannelAction" => {
+                let gid = inst.get_str("guild_id", "");
+                let use_icon = inst.get_bool("use_server_icon", false);
+                let has_icon = use_icon && self.discord.has_cached_asset("guild_icons", &gid);
+                format!(
+                    "{base}|{gid}|{}|{use_icon}|{has_icon}|{}|{:?}",
+                    inst.get_str("channel_id", ""),
+                    inst.voice_dial_cursor,
+                    st.active_voice_channel_id,
+                )
+            }
+            "TextChannelAction" => {
+                let gid = inst.get_str("guild_id", "");
+                let use_icon = inst.get_bool("use_server_icon", false);
+                let has_icon = use_icon && self.discord.has_cached_asset("guild_icons", &gid);
+                format!(
+                    "{base}|{gid}|{}|{use_icon}|{has_icon}",
+                    inst.get_str("channel_id", ""),
+                )
+            }
             "ServerStatusAction" => {
                 let gid = inst.get_str("guild_id", "");
+                let use_icon = inst.get_bool("use_server_icon", true);
+                let has_icon = use_icon && self.discord.has_cached_asset("guild_icons", &gid);
+                let count_unread_chs = inst.get_bool("count_unread_channels", false);
                 format!(
-                    "{base}|{gid}|{}|{:?}|{:?}",
-                    inst.get_bool("use_server_icon", true),
+                    "{base}|{gid}|{use_icon}|{has_icon}|{count_unread_chs}|{:?}|{:?}|{:?}",
                     st.server_unreads.get(&gid),
+                    if count_unread_chs {
+                        st.server_unread_channels.get(&gid)
+                    } else {
+                        None
+                    },
                     st.server_online.get(&gid),
                 )
             }
-            "NotificationAction" => format!(
-                "{base}|{}|{}|{}",
-                st.total_unread_notifications(),
-                st.unread_notifications.len(),
-                inst.notif_cursor,
-            ),
+            "NotificationAction" => {
+                let active_aid = if !st.unread_notifications.is_empty() {
+                    let idx = inst.notif_cursor % st.unread_notifications.len();
+                    st.unread_notifications[idx].author_id.as_str()
+                } else {
+                    ""
+                };
+                let has_av = !active_aid.is_empty() && self.discord.has_cached_asset("avatars", active_aid);
+                format!(
+                    "{base}|{}|{}|{}|{active_aid}|{has_av}",
+                    st.total_unread_notifications(),
+                    st.unread_notifications.len(),
+                    inst.notif_cursor,
+                )
+            }
             "CallMixerAction" => {
                 let list = self.filtered_participants(inst, st);
                 let sel_uid = list
                     .get(inst.mixer_cursor.min(list.len().saturating_sub(1)))
-                    .map(|p| (p.user_id.as_str(), p.volume, p.mute, st.speaking_users.contains(&p.user_id)));
+                    .map(|p| {
+                        let has_av = self.discord.has_cached_asset("avatars", &p.user_id);
+                        (p.user_id.as_str(), p.volume, p.mute, st.speaking_users.contains(&p.user_id), has_av)
+                    });
                 format!(
                     "{base}|{}|{}|{}|{:?}|{:?}",
                     inst.get_str("guild_id", ""),
@@ -1779,9 +1817,17 @@ impl PluginState {
             "ServerStatusAction" if is_down => {
                 let gid = inst_ro.get_str("guild_id", "");
                 if !gid.is_empty() {
-                    open_discord_uri(&format!("discord:///channels/{gid}"));
+                    match self.discord.config_snapshot().client_mode {
+                        ClientMode::OfficialIpc => {
+                            open_discord_uri(&format!("discord:///channels/{gid}"));
+                        }
+                        ClientMode::ThirdPartyCdp | ClientMode::ThirdPartyPlugin => {
+                            self.discord.select_guild(gid.clone());
+                        }
+                    }
                     self.discord.clear_server_unreads(&gid);
                     self.discord.clear_notifications_for_guild(&gid);
+                    self.discord.fetch_guild_stats(&gid);
                 }
                 if let Some(m) = self.slots.get_mut(slot) {
                     m.trigger_clip(ClipPlayback::server_status_pulse());
@@ -2320,6 +2366,12 @@ impl PluginState {
                         inst.settings.insert("use_server_icon".into(), json!(act));
                     }
                 }
+                2 => {
+                    if let Some(act) = cmd.active {
+                        inst.settings
+                            .insert("count_unread_channels".into(), json!(act));
+                    }
+                }
                 _ => {}
             },
 
@@ -2809,9 +2861,26 @@ async fn main() {
                     }
                     DiscordNotification::ParticipantsChanged
                     | DiscordNotification::SpeakingChanged
-                    | DiscordNotification::ServerStatsChanged
-                    | DiscordNotification::AssetReady => {
+                    | DiscordNotification::ServerStatsChanged => {
                         st.render_all_slots(&em_n, false);
+                    }
+                    DiscordNotification::AssetReady => {
+                        // Re-render any slot whose newly cached guild icon / avatar / emoji just landed,
+                        // persisting resting media too so both live frames and inspector previews update.
+                        let dstate = st.discord.state.read().unwrap().clone();
+                        let keys: Vec<String> = st.slots.keys().cloned().collect();
+                        for slot in keys {
+                            let Some(inst) = st.slots.get(&slot).cloned() else {
+                                continue;
+                            };
+                            let sig = st.slot_state_signature(&slot, &inst, &dstate);
+                            if sig != inst.last_static_sig || !inst.resting_sent {
+                                if let Some(m) = st.slots.get_mut(&slot) {
+                                    m.last_static_sig = sig;
+                                }
+                                st.render_and_emit_slot(&slot, &em_n, true);
+                            }
+                        }
                     }
                     DiscordNotification::NotificationReceived => {
                         for inst in st.slots.values_mut() {
@@ -2834,6 +2903,39 @@ async fn main() {
                         st.render_all_slots(&em_n, false);
                     }
                     DiscordNotification::ListsChanged => {
+                        let (online, has_guilds) = {
+                            let ds = st.discord.state.read().unwrap();
+                            (ds.is_online(), !ds.guilds.is_empty())
+                        };
+                        if online && has_guilds {
+                            let instances: Vec<SlotInstance> = st.slots.values().cloned().collect();
+                            for inst in &instances {
+                                match action_stem(&inst.action_id) {
+                                    "ServerStatusAction" => {
+                                        let gid = inst.get_str("guild_id", "");
+                                        let needs_stats = !gid.is_empty()
+                                            && !st
+                                                .discord
+                                                .state
+                                                .read()
+                                                .unwrap()
+                                                .server_online
+                                                .get(&gid)
+                                                .is_some_and(|&n| n > 0);
+                                        if needs_stats {
+                                            st.discord.fetch_guild_stats(&gid);
+                                        }
+                                    }
+                                    "VoiceChannelAction"
+                                    | "TextChannelAction"
+                                    | "CallMixerAction"
+                                    | "SoundboardAction" => {
+                                        st.hydrate_slot_resources(inst);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         st.emit_all_config_rows(&em_n);
                         st.render_all_slots(&em_n, false);
                     }
@@ -2947,6 +3049,33 @@ async fn main() {
                     .any(|s| action_stem(&s.action_id) == "CallMixerAction");
                 if online && has_mixer {
                     st.discord.refresh_selected_voice_channel();
+                }
+            }
+        });
+    }
+
+    // 4b. Periodic 45s Server Status stats sync (ONLY for guilds actively placed on ServerStatusAction!)
+    {
+        let st_s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                let st = st_s.lock().await;
+                let online = st.discord.state.read().unwrap().is_online();
+                if !online {
+                    continue;
+                }
+                let mut guilds_to_refresh = HashSet::new();
+                for inst in st.slots.values() {
+                    if action_stem(&inst.action_id) == "ServerStatusAction" {
+                        let gid = inst.get_str("guild_id", "");
+                        if !gid.is_empty() {
+                            guilds_to_refresh.insert(gid);
+                        }
+                    }
+                }
+                for gid in guilds_to_refresh {
+                    st.discord.fetch_guild_stats(&gid);
                 }
             }
         });
@@ -3598,6 +3727,73 @@ mod tests {
         assert!(!r_ws[1].visible && !r_ws[6].visible);
         assert!(r_ws[9].visible && r_ws[10].visible && r_ws[11].visible && r_ws[12].visible);
         assert!(r_ws[13].visible);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_status_signature_invalidates_when_cached_guild_icon_lands_and_cdn_urls_normalize() {
+        assert_eq!(
+            discord_ipc::normalize_discord_cdn_image_url(
+                "https://cdn.discordapp.com/icons/110175050006577152/a_deadbeef.webp?size=128"
+            ),
+            "https://cdn.discordapp.com/icons/110175050006577152/a_deadbeef.png?size=128"
+        );
+        assert_eq!(
+            discord_ipc::normalize_discord_cdn_image_url(
+                "https://cdn.discordapp.com/icons/42/abc.gif"
+            ),
+            "https://cdn.discordapp.com/icons/42/abc.png"
+        );
+        assert_eq!(
+            discord_ipc::normalize_discord_cdn_image_url("https://example.com/foo.webp"),
+            "https://example.com/foo.webp"
+        );
+
+        let tmp = std::env::temp_dir().join(format!("ballista_discord_icon_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let discord = DiscordClient::start(
+            discord_ipc::DiscordConfig::default(),
+            tmp.clone(),
+            tmp.clone(),
+            ntx,
+        );
+        let plugin = PluginState {
+            plugin_dir: None,
+            data_dir: tmp.clone(),
+            cache_dir: tmp.clone(),
+            assets: AssetBank::new(None),
+            discord: discord.clone(),
+            slots: HashMap::new(),
+            anim_notify: Arc::new(Notify::new()),
+        };
+
+        let mut settings: HashMap<String, Value> = HashMap::new();
+        settings.insert("guild_id".into(), json!("110175050006577152"));
+        settings.insert("use_server_icon".into(), json!(true));
+        let inst = SlotInstance::new(
+            "com_oparada_BallistaDiscord::ServerStatusAction".into(),
+            settings,
+        );
+        let mut dstate = DiscordState::default();
+        dstate.connected = true;
+        dstate.authenticated = true;
+
+        let sig_before = plugin.slot_state_signature("dev::k0", &inst, &dstate);
+        assert!(!discord.has_cached_asset("guild_icons", "110175050006577152"));
+
+        // Simulate prefetch_image finishing and writing guild_icons/110175050006577152.png
+        let icon_dir = tmp.join("guild_icons");
+        std::fs::create_dir_all(&icon_dir).unwrap();
+        std::fs::write(icon_dir.join("110175050006577152.png"), b"png").unwrap();
+        assert!(discord.has_cached_asset("guild_icons", "110175050006577152"));
+
+        let sig_after = plugin.slot_state_signature("dev::k0", &inst, &dstate);
+        assert_ne!(
+            sig_before, sig_after,
+            "ServerStatusAction signature must change when guild icon arrives so AssetReady re-renders the key"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

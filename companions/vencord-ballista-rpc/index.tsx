@@ -36,8 +36,11 @@ import {
 const MediaEngineStore = findStoreLazy("MediaEngineStore");
 const ApplicationStreamingStore = findStoreLazy("ApplicationStreamingStore");
 const GuildChannelStore = findStoreLazy("GuildChannelStore");
+const GuildMemberCountStore = findStoreLazy("GuildMemberCountStore");
+const PresenceStore = findStoreLazy("PresenceStore");
 const SpeakingStore = findStoreLazy("SpeakingStore");
 const ReadStateStore = findStoreLazy("ReadStateStore");
+const GuildReadStateStore = findStoreLazy("GuildReadStateStore");
 const UserGuildSettingsStore = findStoreLazy("UserGuildSettingsStore");
 const SoundboardStore = findStoreLazy("SoundboardStore");
 
@@ -74,6 +77,13 @@ const settings = definePluginSettings({
 let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let stopped = false;
+
+const trackedGuildIds = new Set<string>();
+const guildRestOnlineCache = new Map<string, { online: number; fetchedAt: number }>();
+const guildRestInFlight = new Set<string>();
+const GUILD_REST_TTL_MS = 60000;
+let guildRestRateLimitedUntil = 0;
+let lastPresenceRefreshAt = 0;
 
 function send(payload: Record<string, unknown>) {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -286,16 +296,132 @@ function buildActiveVoice() {
 
 function buildGuildStats(guildId: string) {
     let unreads = 0;
+    let unread_channels = 0;
     let online = 0;
-    for (const ch of buildChannelsForGuild(guildId)) {
-        const m = Number(ReadStateStore?.getMentionCount?.(ch.id) ?? 0);
-        if (m > 0) unreads += m;
-        else if (ReadStateStore?.hasUnread?.(ch.id)) unreads += 1;
+    let online_known = false;
+    const guildMuted = Boolean(UserGuildSettingsStore?.isMuted?.(guildId));
+    const chs = buildChannelsForGuild(guildId);
+
+    if (typeof GuildReadStateStore?.getMentionCount === "function") {
+        const gm = Number(GuildReadStateStore.getMentionCount(guildId) ?? 0);
+        if (Number.isFinite(gm) && gm > 0) unreads = gm;
     }
-    const g: any = GuildStore?.getGuild?.(guildId);
-    const pm = Number(g?.presenceCount ?? g?.approximatePresenceCount ?? 0);
-    if (Number.isFinite(pm) && pm > 0) online = pm;
-    return { unreads, online };
+    let chMentions = 0;
+    for (const ch of chs) {
+        const m = Number(ReadStateStore?.getMentionCount?.(ch.id) ?? 0);
+        if (Number.isFinite(m) && m > 0) {
+            chMentions += m;
+        } else if (
+            !guildMuted &&
+            !UserGuildSettingsStore?.isChannelMuted?.(guildId, ch.id) &&
+            ReadStateStore?.hasUnread?.(ch.id)
+        ) {
+            unread_channels += 1;
+        }
+    }
+    if (chMentions > unreads) unreads = chMentions;
+
+    if (typeof GuildMemberCountStore?.getOnlineCount === "function") {
+        const mc = Number(GuildMemberCountStore.getOnlineCount(guildId));
+        if (Number.isFinite(mc) && mc > 0) {
+            online = mc;
+            online_known = true;
+        }
+    }
+    const cachedRest = guildRestOnlineCache.get(guildId);
+    if (cachedRest && Number.isFinite(cachedRest.online)) {
+        if (!online_known || (online === 0 && cachedRest.online > 0)) {
+            online = cachedRest.online;
+            online_known = true;
+        }
+    }
+    if (
+        online === 0 &&
+        typeof (GuildMemberStore as any)?.getMemberIds === "function" &&
+        typeof PresenceStore?.getStatus === "function"
+    ) {
+        const mids = (GuildMemberStore as any).getMemberIds(guildId);
+        if (Array.isArray(mids) && mids.length > 0 && mids.length <= 2000) {
+            let active = 0;
+            for (const uid of mids) {
+                const st = String(PresenceStore.getStatus(uid) || "offline").toLowerCase();
+                if (st !== "offline" && st !== "invisible") active += 1;
+            }
+            if (active > 0) {
+                online = active;
+                online_known = true;
+            }
+        }
+    }
+    if (online === 0) {
+        const g: any = GuildStore?.getGuild?.(guildId);
+        const pm = Number(g?.presenceCount ?? g?.approximatePresenceCount ?? 0);
+        if (Number.isFinite(pm) && pm > 0) {
+            online = pm;
+            online_known = true;
+        }
+    }
+    if (online === 0 && VoiceStateStore?.getVoiceStatesForChannel) {
+        let vcUsers = 0;
+        for (const ch of chs) {
+            if (ch.kind !== 2 && ch.kind !== 13) continue;
+            const states = VoiceStateStore.getVoiceStatesForChannel(ch.id) ?? {};
+            vcUsers += Array.isArray(states) ? states.length : Object.keys(states).length;
+        }
+        if (vcUsers > 0) {
+            online = vcUsers;
+            online_known = true;
+        }
+    }
+    return { unreads, unread_channels, online, online_known };
+}
+
+function emitGuildStats(guildId: string) {
+    if (!guildId) return;
+    const st = buildGuildStats(guildId);
+    send({
+        type: "server_stats",
+        guild_id: guildId,
+        unreads: st.unreads,
+        unread_channels: st.unread_channels,
+        online: st.online,
+        online_known: st.online_known,
+    });
+}
+
+function maybeFetchGuildOnlineViaRest(guildId: string, force: boolean) {
+    if (!guildId || typeof RestAPI?.get !== "function") return;
+    const now = Date.now();
+    if (now < guildRestRateLimitedUntil) return;
+    if (guildRestInFlight.has(guildId)) return;
+    const cached = guildRestOnlineCache.get(guildId);
+    if (!force && cached && now - cached.fetchedAt < GUILD_REST_TTL_MS) return;
+
+    if (!force && typeof GuildMemberCountStore?.getOnlineCount === "function") {
+        const live = Number(GuildMemberCountStore.getOnlineCount(guildId));
+        if (Number.isFinite(live) && live > 0) return;
+    }
+
+    guildRestInFlight.add(guildId);
+    RestAPI.get({ url: `/guilds/${guildId}?with_counts=true` })
+        .then((res: any) => {
+            const body = res?.body ?? res ?? {};
+            const approx = Number(body.approximate_presence_count ?? body.presence_count ?? NaN);
+            if (Number.isFinite(approx) && approx >= 0) {
+                guildRestOnlineCache.set(guildId, { online: approx, fetchedAt: Date.now() });
+                emitGuildStats(guildId);
+            }
+        })
+        .catch((err: any) => {
+            const status = Number(err?.status ?? err?.body?.code ?? 0);
+            if (status === 429) {
+                const retryMs = Math.max(15000, Number(err?.body?.retry_after ?? 30) * 1000);
+                guildRestRateLimitedUntil = Date.now() + retryMs;
+            }
+        })
+        .finally(() => {
+            guildRestInFlight.delete(guildId);
+        });
 }
 
 function isChannelMutedForNotifications(ch: any): boolean {
@@ -356,11 +482,13 @@ function emitSnapshot() {
     const guilds = buildGuilds();
     const active_voice = buildActiveVoice();
     const server_unreads: Record<string, number> = {};
+    const server_unread_channels: Record<string, number> = {};
     const server_online: Record<string, number> = {};
     for (const g of guilds) {
         const st = buildGuildStats(g.id);
-        if (st.unreads > 0) server_unreads[g.id] = st.unreads;
-        if (st.online > 0) server_online[g.id] = st.online;
+        server_unreads[g.id] = st.unreads;
+        server_unread_channels[g.id] = st.unread_channels;
+        if (st.online_known || st.online > 0) server_online[g.id] = st.online;
     }
     send({
         type: "state_snapshot",
@@ -372,9 +500,13 @@ function emitSnapshot() {
         active_voice,
         speaking_users: active_voice.speaking_users,
         server_unreads,
+        server_unread_channels,
         server_online,
         unread_channel_ids: buildActiveUnreadNotificationChannels(),
     });
+    for (const gid of trackedGuildIds) {
+        maybeFetchGuildOnlineViaRest(gid, false);
+    }
 }
 
 function handleCommand(cmd: any) {
@@ -454,6 +586,18 @@ function handleCommand(cmd: any) {
             }
             break;
         }
+        case "select_guild": {
+            const gid = String(cmd.guild_id || "");
+            if (!gid) break;
+            if (typeof NavigationRouter?.transitionTo === "function") {
+                NavigationRouter.transitionTo(`/channels/${gid}`);
+            } else {
+                const chs = buildChannelsForGuild(gid);
+                const firstText = chs.find((c) => c.kind === 0 || c.kind === 5);
+                TextChannelMod?.selectChannel?.({ guildId: gid, channelId: firstText?.id ?? null });
+            }
+            break;
+        }
         case "set_user_voice_settings": {
             const uid = String(cmd.user_id || "");
             if (!uid) break;
@@ -494,8 +638,9 @@ function handleCommand(cmd: any) {
         case "fetch_guild_stats": {
             const gid = String(cmd.guild_id || "");
             if (gid) {
-                const st = buildGuildStats(gid);
-                send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+                trackedGuildIds.add(gid);
+                emitGuildStats(gid);
+                maybeFetchGuildOnlineViaRest(gid, false);
             }
             break;
         }
@@ -600,8 +745,7 @@ const onMessageCreate = (ev: any) => {
     const gid = ch?.guild_id ? String(ch.guild_id) : null;
 
     if (gid) {
-        const st = buildGuildStats(gid);
-        send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+        emitGuildStats(gid);
     }
 
     const curCid = String(SelectedChannelStore?.getChannelId?.() ?? "");
@@ -647,9 +791,7 @@ const onChannelCleared = (ev: any) => {
         send({ type: "notifications_clear_channel", channel_id: cid });
         const ch = ChannelStore?.getChannel?.(cid);
         if (ch?.guild_id) {
-            const gid = String(ch.guild_id);
-            const st = buildGuildStats(gid);
-            send({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+            emitGuildStats(String(ch.guild_id));
         }
     }
     setTimeout(emitUnreadSync, 180);
@@ -658,10 +800,30 @@ const onBulkReadOrDelete = () => {
     setTimeout(() => {
         emitUnreadSync();
         for (const g of buildGuilds()) {
-            const st = buildGuildStats(g.id);
-            send({ type: "server_stats", guild_id: g.id, unreads: st.unreads, online: st.online });
+            emitGuildStats(g.id);
         }
     }, 200);
+};
+const onConnectionHydrated = () => {
+    setTimeout(emitSnapshot, 350);
+};
+const onGuildPresenceEvent = (ev: any) => {
+    const gid = String(ev?.guildId ?? ev?.guild_id ?? "");
+    if (gid) {
+        if (trackedGuildIds.size === 0 || trackedGuildIds.has(gid)) {
+            emitGuildStats(gid);
+        }
+        return;
+    }
+    if (trackedGuildIds.size > 0) {
+        const now = Date.now();
+        if (now - lastPresenceRefreshAt >= 10000) {
+            lastPresenceRefreshAt = now;
+            for (const tid of trackedGuildIds) {
+                emitGuildStats(tid);
+            }
+        }
+    }
 };
 
 const FLUX_SUBS: Array<[string, (ev: any) => void]> = [
@@ -694,6 +856,13 @@ const FLUX_SUBS: Array<[string, (ev: any) => void]> = [
     ["WINDOW_FOCUS", onBulkReadOrDelete],
     ["GUILD_CREATE", onGuildListChange],
     ["GUILD_DELETE", onGuildListChange],
+    ["CONNECTION_OPEN", onConnectionHydrated],
+    ["POST_CONNECTION_OPEN", onConnectionHydrated],
+    ["CACHE_LOADED", onConnectionHydrated],
+    ["CACHE_LOADED_LAZY", onConnectionHydrated],
+    ["ONLINE_GUILD_MEMBER_COUNT_UPDATE", onGuildPresenceEvent],
+    ["GUILD_MEMBER_LIST_UPDATE", onGuildPresenceEvent],
+    ["PRESENCE_UPDATES", onGuildPresenceEvent],
 ];
 
 function scheduleReconnect() {

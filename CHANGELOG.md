@@ -1,3 +1,14 @@
+# Ballista-Discord Version 2.2.1 Changelog
+
+### Server Status & Vesktop Reliability Fixes
+* **Accurate Live Online Member Counts**: Vesktop/CDP and BallistaRPC now resolve online counts via `GuildMemberCountStore`, a rate-limited `?with_counts=true` REST lookup (cached 60s, 429 backoff), `PresenceStore`, and voice-state fallbacks. Official IPC adds the `guilds` OAuth scope with a 60s batched `@me/guilds?with_counts=true` fallback for servers with the public widget disabled (re-authorize once after updating).
+* **Mentions-Only Unread Badge**: The red Server Status pill now shows real @mentions by default and respects muted servers/channels. A new **Include Unread Channels** toggle optionally adds unmuted unread channels. Counts now clear back to `0` correctly (removed the one-way ratchet and stale persisted values).
+* **Server Icons Appear Reliably**: Keys now re-render as soon as a server icon, avatar, or emoji finishes downloading; Discord CDN `.webp`/`.gif` URLs are normalized to PNG and validated before caching.
+* **Post-Boot Vesktop Recovery**: Fixed the bridge staying stuck at `user=none guilds=0` after reboot — it now re-hydrates on `CONNECTION_OPEN` / `CACHE_LOADED`, boot retries, and the 12s heartbeat.
+* **In-App Server Navigation**: Pressing Server Status on Vesktop/CDP/BallistaRPC navigates inside the client; tracked servers refresh stats every 45s.
+
+---
+
 # DiscordSC Version 1.2.3 Changelog
 
 ### Version 1.2.3 Improvements

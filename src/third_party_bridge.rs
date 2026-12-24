@@ -152,8 +152,11 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   let SelectedChannelStore = null;
   let VoiceStateStore = null;
   let GuildMemberStore = null;
+  let GuildMemberCountStore = null;
+  let PresenceStore = null;
   let SpeakingStore = null;
   let ReadStateStore = null;
+  let GuildReadStateStore = null;
   let UserGuildSettingsStore = null;
   let SoundboardStore = null;
   let SoundboardActions = null;
@@ -161,6 +164,16 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
   let TextChannelMod = null;
   let NavigationRouter = null;
   let RestAPI = null;
+
+  const trackedGuildIds = new Set();
+  const guildRestOnlineCache = new Map();
+  const guildRestInFlight = new Set();
+  const GUILD_REST_TTL_MS = 60000;
+  let guildRestRateLimitedUntil = 0;
+  let lastSnapshotReady = false;
+  let lastTrackedSyncAt = 0;
+  let lastPresenceRefreshAt = 0;
+  const bootRetryTimers = [];
 
   function resolveModules(forceRescan) {
     if (!FluxDispatcher) FluxDispatcher = wp.common.FluxDispatcher || wp.findByProps(["dispatch", "subscribe"], forceRescan);
@@ -184,8 +197,11 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     if (!SelectedChannelStore) SelectedChannelStore = wp.common.SelectedChannelStore || wp.findStore("SelectedChannelStore", forceRescan) || wp.findByProps(["getVoiceChannelId", "getChannelId"], forceRescan);
     if (!VoiceStateStore) VoiceStateStore = wp.common.VoiceStateStore || wp.findStore("VoiceStateStore", forceRescan) || wp.findByProps(["getVoiceStatesForChannel"], forceRescan);
     if (!GuildMemberStore) GuildMemberStore = wp.common.GuildMemberStore || wp.findStore("GuildMemberStore", forceRescan) || wp.findByProps(["getNick"], forceRescan);
+    if (!GuildMemberCountStore) GuildMemberCountStore = wp.findStore("GuildMemberCountStore", forceRescan) || wp.findByProps(["getOnlineCount", "getMemberCount"], forceRescan);
+    if (!PresenceStore) PresenceStore = wp.common.PresenceStore || wp.findStore("PresenceStore", forceRescan) || wp.findByProps(["getStatus", "isMobileOnline"], forceRescan);
     if (!SpeakingStore) SpeakingStore = wp.findStore("SpeakingStore", forceRescan) || wp.findByProps(["isSpeaking"], forceRescan);
     if (!ReadStateStore) ReadStateStore = wp.findStore("ReadStateStore", forceRescan) || wp.findByProps(["getMentionCount", "hasUnread"], forceRescan);
+    if (!GuildReadStateStore) GuildReadStateStore = wp.findStore("GuildReadStateStore", forceRescan);
     if (!UserGuildSettingsStore) UserGuildSettingsStore = wp.findStore("UserGuildSettingsStore", forceRescan) || wp.findByProps(["isMuted", "isChannelMuted"], forceRescan);
     if (!SoundboardStore) SoundboardStore = wp.findStore("SoundboardStore", forceRescan) || wp.findByProps(["getSoundsForGuild"], forceRescan);
     if (!SoundboardActions) SoundboardActions = wp.findByProps(["maybeFetchSoundboardSounds"], forceRescan) || wp.findByProps(["playSound"], forceRescan);
@@ -450,21 +466,141 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
 
   function buildGuildStats(guildId) {
     let unreads = 0;
+    let unread_channels = 0;
     let online = 0;
+    let online_known = false;
     try {
+      const guildMuted = Boolean(UserGuildSettingsStore?.isMuted?.(guildId));
+      const chs = buildChannelsForGuild(guildId);
+
+      // 1. Mentions (matches Discord's red server badge) + unmuted unread channels (optional)
+      if (typeof GuildReadStateStore?.getMentionCount === "function") {
+        const gm = Number(GuildReadStateStore.getMentionCount(guildId) || 0);
+        if (Number.isFinite(gm) && gm > 0) unreads = gm;
+      }
       if (ReadStateStore?.getMentionCount) {
-        const chs = buildChannelsForGuild(guildId);
+        let chMentions = 0;
         for (const ch of chs) {
           const m = Number(ReadStateStore.getMentionCount(ch.id) || 0);
-          if (m > 0) unreads += m;
-          else if (ReadStateStore.hasUnread?.(ch.id)) unreads += 1;
+          if (Number.isFinite(m) && m > 0) {
+            chMentions += m;
+          } else if (
+            !guildMuted &&
+            !UserGuildSettingsStore?.isChannelMuted?.(guildId, ch.id) &&
+            ReadStateStore.hasUnread?.(ch.id)
+          ) {
+            unread_channels += 1;
+          }
+        }
+        if (chMentions > unreads) unreads = chMentions;
+      }
+
+      // 2. Multi-tier live online member count
+      // Tier A: GuildMemberCountStore.getOnlineCount(guildId) (native live store for subscribed guilds)
+      if (typeof GuildMemberCountStore?.getOnlineCount === "function") {
+        const mc = Number(GuildMemberCountStore.getOnlineCount(guildId));
+        if (Number.isFinite(mc) && mc > 0) {
+          online = mc;
+          online_known = true;
         }
       }
-      const g = GuildStore?.getGuild?.(guildId);
-      const pm = Number(g?.presenceCount || g?.approximatePresenceCount || 0);
-      if (Number.isFinite(pm) && pm > 0) online = pm;
+      // Tier B: Cached authenticated REST approximate_presence_count (?with_counts=true)
+      const cachedRest = guildRestOnlineCache.get(guildId);
+      if (cachedRest && Number.isFinite(cachedRest.online)) {
+        if (!online_known || (online === 0 && cachedRest.online > 0)) {
+          online = cachedRest.online;
+          online_known = true;
+        }
+      }
+      // Tier C: Local PresenceStore count over cached GuildMemberStore IDs (small/medium servers)
+      if (online === 0 && typeof GuildMemberStore?.getMemberIds === "function" && typeof PresenceStore?.getStatus === "function") {
+        const mids = GuildMemberStore.getMemberIds(guildId);
+        if (Array.isArray(mids) && mids.length > 0 && mids.length <= 2000) {
+          let active = 0;
+          for (const uid of mids) {
+            const st = String(PresenceStore.getStatus(uid) || "offline").toLowerCase();
+            if (st !== "offline" && st !== "invisible") active += 1;
+          }
+          if (active > 0) {
+            online = active;
+            online_known = true;
+          }
+        }
+      }
+      // Tier D: Legacy GuildRecord field fallback (if populated)
+      if (online === 0) {
+        const g = GuildStore?.getGuild?.(guildId);
+        const pm = Number(g?.presenceCount || g?.approximatePresenceCount || 0);
+        if (Number.isFinite(pm) && pm > 0) {
+          online = pm;
+          online_known = true;
+        }
+      }
+      // Tier E: Active voice states in this guild
+      if (online === 0 && VoiceStateStore?.getVoiceStatesForChannel) {
+        let vcUsers = 0;
+        for (const ch of chs) {
+          if (ch.kind !== 2 && ch.kind !== 13) continue;
+          const states = VoiceStateStore.getVoiceStatesForChannel(ch.id) || {};
+          const count = Array.isArray(states) ? states.length : Object.keys(states).length;
+          vcUsers += count;
+        }
+        if (vcUsers > 0) {
+          online = vcUsers;
+          online_known = true;
+        }
+      }
     } catch (_) {}
-    return { unreads, online };
+    return { unreads, unread_channels, online, online_known };
+  }
+
+  function emitGuildStats(guildId) {
+    if (!guildId) return;
+    const st = buildGuildStats(guildId);
+    emit({
+      type: "server_stats",
+      guild_id: guildId,
+      unreads: st.unreads,
+      unread_channels: st.unread_channels,
+      online: st.online,
+      online_known: st.online_known,
+    });
+  }
+
+  function maybeFetchGuildOnlineViaRest(guildId, force) {
+    if (!guildId || typeof RestAPI?.get !== "function") return;
+    const now = Date.now();
+    if (now < guildRestRateLimitedUntil) return;
+    if (guildRestInFlight.has(guildId)) return;
+    const cached = guildRestOnlineCache.get(guildId);
+    if (!force && cached && (now - cached.fetchedAt) < GUILD_REST_TTL_MS) return;
+
+    // Skip REST if live GuildMemberCountStore already has a positive count and we aren't forcing
+    if (!force && typeof GuildMemberCountStore?.getOnlineCount === "function") {
+      const live = Number(GuildMemberCountStore.getOnlineCount(guildId));
+      if (Number.isFinite(live) && live > 0) return;
+    }
+
+    guildRestInFlight.add(guildId);
+    RestAPI.get({ url: `/guilds/${guildId}?with_counts=true` })
+      .then((res) => {
+        const body = res?.body || res || {};
+        const approx = Number(body.approximate_presence_count ?? body.presence_count ?? NaN);
+        if (Number.isFinite(approx) && approx >= 0) {
+          guildRestOnlineCache.set(guildId, { online: approx, fetchedAt: Date.now() });
+          emitGuildStats(guildId);
+        }
+      })
+      .catch((err) => {
+        const status = Number(err?.status || err?.body?.code || 0);
+        if (status === 429) {
+          const retryMs = Math.max(15000, Number(err?.body?.retry_after || 30) * 1000);
+          guildRestRateLimitedUntil = Date.now() + retryMs;
+        }
+      })
+      .finally(() => {
+        guildRestInFlight.delete(guildId);
+      });
   }
 
   function isChannelMutedForNotifications(ch) {
@@ -532,6 +668,28 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     }
   }
 
+  function clearBootRetries() {
+    while (bootRetryTimers.length > 0) {
+      clearTimeout(bootRetryTimers.pop());
+    }
+  }
+
+  function scheduleBootRetries() {
+    if (bootRetryTimers.length > 0) return;
+    for (const delay of [2000, 5000, 10000]) {
+      bootRetryTimers.push(setTimeout(() => {
+        if (lastSnapshotReady) return;
+        resolveModules(true);
+        ensureSubscribed();
+        const meNow = UserStore?.getCurrentUser?.();
+        const gNow = buildGuilds();
+        if (meNow?.id || gNow.length > 0) {
+          emitSnapshot();
+        }
+      }, delay));
+    }
+  }
+
   function emitSnapshot() {
     resolveModules(false);
     const me = buildUser(UserStore?.getCurrentUser?.());
@@ -539,16 +697,26 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     const guilds = buildGuilds();
     const active_voice = buildActiveVoice();
     const server_unreads = {};
+    const server_unread_channels = {};
     const server_online = {};
     for (const g of guilds) {
       const st = buildGuildStats(g.id);
-      if (st.unreads > 0) server_unreads[g.id] = st.unreads;
-      if (st.online > 0) server_online[g.id] = st.online;
+      server_unreads[g.id] = st.unreads;
+      server_unread_channels[g.id] = st.unread_channels;
+      if (st.online_known || st.online > 0) {
+        server_online[g.id] = st.online;
+      }
     }
     const unread_channel_ids = buildActiveUnreadNotificationChannels();
+    lastSnapshotReady = Boolean(me.id && guilds.length > 0);
+    if (lastSnapshotReady) {
+      clearBootRetries();
+    } else {
+      scheduleBootRetries();
+    }
     emitLog(
       "info",
-      `snapshot vencord=${wp.isVencord} user=${me.username || "none"} guilds=${guilds.length} mods={disp:${Boolean(FluxDispatcher)},media:${Boolean(MediaEngineStore)},streamStore:${Boolean(ApplicationStreamingStore)},mute:${Boolean(ToggleSelfMuteMod)},deaf:${Boolean(ToggleSelfDeafMod)},video:${Boolean(SetVideoMod)},stopStream:${Boolean(StopStreamMod)},goLive:${Boolean(OpenGoLiveMod)},inVol:${Boolean(SetInputVolMod)},outVol:${Boolean(SetOutputVolMod)},vc:${Boolean(VoiceChannelMod)},nav:${Boolean(NavigationRouter)},rest:${Boolean(RestAPI)}}`
+      `snapshot vencord=${wp.isVencord} user=${me.username || "none"} guilds=${guilds.length} mods={disp:${Boolean(FluxDispatcher)},media:${Boolean(MediaEngineStore)},streamStore:${Boolean(ApplicationStreamingStore)},memberCount:${Boolean(GuildMemberCountStore)},presence:${Boolean(PresenceStore)},mute:${Boolean(ToggleSelfMuteMod)},deaf:${Boolean(ToggleSelfDeafMod)},video:${Boolean(SetVideoMod)},stopStream:${Boolean(StopStreamMod)},goLive:${Boolean(OpenGoLiveMod)},inVol:${Boolean(SetInputVolMod)},outVol:${Boolean(SetOutputVolMod)},vc:${Boolean(VoiceChannelMod)},nav:${Boolean(NavigationRouter)},rest:${Boolean(RestAPI)}}`
     );
     emit({
       type: "state_snapshot",
@@ -559,9 +727,13 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       active_voice,
       speaking_users: active_voice.speaking_users,
       server_unreads,
+      server_unread_channels,
       server_online,
       unread_channel_ids,
     });
+    for (const gid of trackedGuildIds) {
+      maybeFetchGuildOnlineViaRest(gid, false);
+    }
   }
 
   const handlers = {};
@@ -591,8 +763,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
 
       // Always keep server unread stats fresh
       if (gid) {
-        const st = buildGuildStats(gid);
-        emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+        emitGuildStats(gid);
       }
 
       // Skip if user is actively viewing this channel in a focused window
@@ -647,9 +818,7 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
         emit({ type: "notifications_clear_channel", channel_id: cid });
         const ch = ChannelStore?.getChannel?.(cid);
         if (ch?.guild_id) {
-          const gid = String(ch.guild_id);
-          const st = buildGuildStats(gid);
-          emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+          emitGuildStats(String(ch.guild_id));
         }
       }
       setTimeout(emitUnreadSync, 180);
@@ -660,13 +829,38 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       setTimeout(() => {
         emitUnreadSync();
         for (const g of buildGuilds()) {
-          const st = buildGuildStats(g.id);
-          emit({ type: "server_stats", guild_id: g.id, unreads: st.unreads, online: st.online });
+          emitGuildStats(g.id);
         }
       }, 200);
     } catch (_) {}
   };
   const onGuildListChange = () => emit({ type: "guilds", guilds: buildGuilds() });
+  const onConnectionHydrated = () => {
+    setTimeout(() => {
+      resolveModules(true);
+      emitSnapshot();
+    }, 350);
+  };
+  const onGuildPresenceEvent = (ev) => {
+    try {
+      const gid = String(ev?.guildId || ev?.guild_id || "");
+      if (gid) {
+        if (trackedGuildIds.size === 0 || trackedGuildIds.has(gid)) {
+          emitGuildStats(gid);
+        }
+        return;
+      }
+      if (trackedGuildIds.size > 0) {
+        const now = Date.now();
+        if (now - lastPresenceRefreshAt >= 10000) {
+          lastPresenceRefreshAt = now;
+          for (const tid of trackedGuildIds) {
+            emitGuildStats(tid);
+          }
+        }
+      }
+    } catch (_) {}
+  };
 
   let subscribed = false;
   function ensureSubscribed() {
@@ -701,6 +895,13 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
       ["WINDOW_FOCUS", onBulkReadOrDelete],
       ["GUILD_CREATE", onGuildListChange],
       ["GUILD_DELETE", onGuildListChange],
+      ["CONNECTION_OPEN", onConnectionHydrated],
+      ["POST_CONNECTION_OPEN", onConnectionHydrated],
+      ["CACHE_LOADED", onConnectionHydrated],
+      ["CACHE_LOADED_LAZY", onConnectionHydrated],
+      ["ONLINE_GUILD_MEMBER_COUNT_UPDATE", onGuildPresenceEvent],
+      ["GUILD_MEMBER_LIST_UPDATE", onGuildPresenceEvent],
+      ["PRESENCE_UPDATES", onGuildPresenceEvent],
     ];
     for (const [evName, fn] of subs) {
       try {
@@ -813,6 +1014,20 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
           }
           break;
         }
+        case "select_guild": {
+          const gid = String(cmd.guild_id || "");
+          if (!gid) break;
+          if (typeof NavigationRouter?.transitionTo === "function") {
+            NavigationRouter.transitionTo(`/channels/${gid}`);
+          } else if (typeof TextChannelMod?.selectChannel === "function") {
+            const chs = buildChannelsForGuild(gid);
+            const firstText = chs.find((c) => c.kind === 0 || c.kind === 5);
+            TextChannelMod.selectChannel({ guildId: gid, channelId: firstText?.id || null });
+          } else {
+            emitLog("warn", "select_guild failed: transitionTo & selectChannel unresolved");
+          }
+          break;
+        }
         case "set_user_voice_settings": {
           const uid = String(cmd.user_id || "");
           if (!uid) break;
@@ -854,8 +1069,9 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
         case "fetch_guild_stats": {
           const gid = String(cmd.guild_id || "");
           if (gid) {
-            const st = buildGuildStats(gid);
-            emit({ type: "server_stats", guild_id: gid, unreads: st.unreads, online: st.online });
+            trackedGuildIds.add(gid);
+            emitGuildStats(gid);
+            maybeFetchGuildOnlineViaRest(gid, false);
           }
           break;
         }
@@ -973,13 +1189,37 @@ const BALLISTA_CDP_BRIDGE_JS: &str = r#"(function() {
     }
   };
 
+  window.__ballistaDiscordHeartbeat = function() {
+    try {
+      if (!lastSnapshotReady) {
+        resolveModules(true);
+        ensureSubscribed();
+        const meNow = UserStore?.getCurrentUser?.();
+        const gNow = buildGuilds();
+        if (meNow?.id || gNow.length > 0) {
+          emitSnapshot();
+        }
+        return;
+      }
+      if (trackedGuildIds.size > 0 && Date.now() - lastTrackedSyncAt >= 45000) {
+        lastTrackedSyncAt = Date.now();
+        for (const gid of trackedGuildIds) {
+          emitGuildStats(gid);
+          maybeFetchGuildOnlineViaRest(gid, false);
+        }
+      }
+    } catch (_) {}
+  };
+
   window.__ballistaDiscordCleanup = function() {
+    clearBootRetries();
     if (FluxDispatcher && typeof FluxDispatcher.unsubscribe === "function") {
       for (const [evName, fn] of Object.entries(handlers)) {
         try { FluxDispatcher.unsubscribe(evName, fn); } catch (_) {}
       }
     }
     delete window.__ballistaDiscordCmd;
+    delete window.__ballistaDiscordHeartbeat;
   };
 
   emitSnapshot();
@@ -1120,6 +1360,9 @@ pub fn ipc_action_to_bridge_cmd(action: &IpcAction) -> Option<Value> {
         })),
         IpcAction::RefreshGuildStats { guild_id } => {
             Some(json!({ "type": "fetch_guild_stats", "guild_id": guild_id }))
+        }
+        IpcAction::SelectGuild { guild_id } => {
+            Some(json!({ "type": "select_guild", "guild_id": guild_id }))
         }
         IpcAction::Reconnect | IpcAction::AuthorizeNow => None,
     }
@@ -1364,11 +1607,21 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                         }
                     }
                 }
+                if let Some(ucm) = msg.get("server_unread_channels").and_then(|x| x.as_object()) {
+                    for (gid, val) in ucm {
+                        if let Some(n) = val.as_u64() {
+                            st.server_unread_channels.insert(gid.clone(), n as u32);
+                            stats_dirty = true;
+                        }
+                    }
+                }
                 if let Some(om) = msg.get("server_online").and_then(|x| x.as_object()) {
                     for (gid, val) in om {
                         if let Some(n) = val.as_u64() {
-                            st.server_online.insert(gid.clone(), n as u32);
-                            stats_dirty = true;
+                            if n > 0 || !st.server_online.contains_key(gid) {
+                                st.server_online.insert(gid.clone(), n as u32);
+                                stats_dirty = true;
+                            }
                         }
                     }
                 }
@@ -1377,6 +1630,7 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
                 let snap = if stats_dirty {
                     Some(ServerStatsPersist {
                         unreads: st.server_unreads.clone(),
+                        unread_channels: st.server_unread_channels.clone(),
                         online: st.server_online.clone(),
                     })
                 } else {
@@ -1667,16 +1921,26 @@ pub fn apply_bridge_message(client: &DiscordClient, msg: &Value, default_client_
 
         "server_stats" => {
             if let Some(gid) = msg.get("guild_id").and_then(|x| x.as_str()) {
+                let online_known = msg
+                    .get("online_known")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(true);
                 let persist = {
                     let mut st = client.state.write().unwrap();
                     if let Some(u) = msg.get("unreads").and_then(|x| x.as_u64()) {
                         st.server_unreads.insert(gid.to_string(), u as u32);
                     }
+                    if let Some(uc) = msg.get("unread_channels").and_then(|x| x.as_u64()) {
+                        st.server_unread_channels.insert(gid.to_string(), uc as u32);
+                    }
                     if let Some(o) = msg.get("online").and_then(|x| x.as_u64()) {
-                        st.server_online.insert(gid.to_string(), o as u32);
+                        if o > 0 || online_known || !st.server_online.contains_key(gid) {
+                            st.server_online.insert(gid.to_string(), o as u32);
+                        }
                     }
                     ServerStatsPersist {
                         unreads: st.server_unreads.clone(),
+                        unread_channels: st.server_unread_channels.clone(),
                         online: st.server_online.clone(),
                     }
                 };
@@ -1875,9 +2139,10 @@ pub async fn run_cdp_cycle(
                 }
             }
             _ = heartbeat.tick() => {
-                // Re-inject silently if Discord Web reloaded/navigated
+                // Re-inject silently if Discord Web reloaded/navigated, or recover from a post-boot
+                // `user=none guilds=0` snapshot & refresh tracked Server Status guilds.
                 let expr = format!(
-                    "if (typeof window.__ballistaDiscordCmd !== 'function') {{ {BALLISTA_CDP_BRIDGE_JS} }}"
+                    "if (typeof window.__ballistaDiscordCmd !== 'function') {{ {BALLISTA_CDP_BRIDGE_JS} }} else if (typeof window.__ballistaDiscordHeartbeat === 'function') {{ window.__ballistaDiscordHeartbeat(); }}"
                 );
                 let (_, msg) = send_cdp(
                     "Runtime.evaluate",
@@ -2381,6 +2646,91 @@ mod tests {
             "Vesktop (CDP)",
         );
         assert_eq!(client.state.read().unwrap().unread_notifications.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn server_stats_tracks_mentions_unread_channels_and_authoritative_online_counts() {
+        let tmp = std::env::temp_dir()
+            .join(format!("ballista_discord_srvstats_{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let (ntx, _nrx) = mpsc::unbounded_channel();
+        let cfg = DiscordConfig {
+            client_mode: ClientMode::ThirdPartyCdp,
+            ..Default::default()
+        };
+        let client = DiscordClient::start(cfg, tmp.clone(), tmp.clone(), ntx);
+
+        // Bridge command mapping for SelectGuild
+        let nav = ipc_action_to_bridge_cmd(&IpcAction::SelectGuild {
+            guild_id: "nobara_1".into(),
+        });
+        assert_eq!(
+            nav,
+            Some(json!({ "type": "select_guild", "guild_id": "nobara_1" }))
+        );
+
+        // Initial snapshot with mentions=2, unread_channels=35, online=420
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "state_snapshot",
+                "user": { "id": "1", "username": "oscar" },
+                "guilds": [{ "id": "nobara_1", "name": "Nobara" }],
+                "server_unreads": { "nobara_1": 2 },
+                "server_unread_channels": { "nobara_1": 35 },
+                "server_online": { "nobara_1": 420 }
+            }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert_eq!(st.server_unreads.get("nobara_1").copied(), Some(2));
+            assert_eq!(st.server_unread_channels.get("nobara_1").copied(), Some(35));
+            assert_eq!(st.server_online.get("nobara_1").copied(), Some(420));
+        }
+
+        // Unauthoritative online=0 (while REST is still pending) must NOT clobber cached 420,
+        // while mentions dropping to 0 MUST clear cleanly.
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "server_stats",
+                "guild_id": "nobara_1",
+                "unreads": 0,
+                "unread_channels": 12,
+                "online": 0,
+                "online_known": false
+            }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert_eq!(st.server_unreads.get("nobara_1").copied(), Some(0));
+            assert_eq!(st.server_unread_channels.get("nobara_1").copied(), Some(12));
+            assert_eq!(st.server_online.get("nobara_1").copied(), Some(420));
+        }
+
+        // Authoritative REST/store update replaces online count accurately
+        apply_bridge_message(
+            &client,
+            &json!({
+                "type": "server_stats",
+                "guild_id": "nobara_1",
+                "unreads": 0,
+                "unread_channels": 0,
+                "online": 16,
+                "online_known": true
+            }),
+            "Vesktop (CDP)",
+        );
+        {
+            let st = client.state.read().unwrap();
+            assert_eq!(st.server_unreads.get("nobara_1").copied(), Some(0));
+            assert_eq!(st.server_unread_channels.get("nobara_1").copied(), Some(0));
+            assert_eq!(st.server_online.get("nobara_1").copied(), Some(16));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

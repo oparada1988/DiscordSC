@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::Command as TokioCommand;
@@ -167,6 +167,8 @@ pub struct ServerStatsPersist {
     #[serde(default)]
     pub unreads: HashMap<String, u32>,
     #[serde(default)]
+    pub unread_channels: HashMap<String, u32>,
+    #[serde(default)]
     pub online: HashMap<String, u32>,
 }
 
@@ -196,6 +198,7 @@ pub struct DiscordState {
     pub speaking_users: HashSet<String>,
     pub unread_notifications: Vec<UnreadNotification>,
     pub server_unreads: HashMap<String, u32>,
+    pub server_unread_channels: HashMap<String, u32>,
     pub server_online: HashMap<String, u32>,
 }
 
@@ -226,6 +229,7 @@ impl Default for DiscordState {
             speaking_users: HashSet::new(),
             unread_notifications: Vec::new(),
             server_unreads: HashMap::new(),
+            server_unread_channels: HashMap::new(),
             server_online: HashMap::new(),
         }
     }
@@ -351,6 +355,9 @@ pub(crate) enum IpcAction {
     RefreshGuildStats {
         guild_id: String,
     },
+    SelectGuild {
+        guild_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -394,6 +401,7 @@ pub struct DiscordClient {
     wake_notify: Arc<Notify>,
     notif_tx: mpsc::UnboundedSender<DiscordNotification>,
     fetching_assets: Arc<Mutex<HashSet<String>>>,
+    last_me_guilds_fetch: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DiscordClient {
@@ -407,6 +415,7 @@ impl DiscordClient {
         initial_state.unread_notifications = load_unread_notifications(&data_dir);
         let stats = load_server_stats(&data_dir);
         initial_state.server_unreads = stats.unreads;
+        initial_state.server_unread_channels = stats.unread_channels;
         initial_state.server_online = stats.online;
         match config.client_mode {
             ClientMode::OfficialIpc => {
@@ -452,6 +461,7 @@ impl DiscordClient {
             wake_notify: wake_notify.clone(),
             notif_tx: notif_tx.clone(),
             fetching_assets: Arc::new(Mutex::new(HashSet::new())),
+            last_me_guilds_fetch: Arc::new(Mutex::new(None)),
         };
 
         let runner = client.clone();
@@ -581,6 +591,13 @@ impl DiscordClient {
         });
     }
 
+    pub fn select_guild(&self, guild_id: String) {
+        if guild_id.is_empty() {
+            return;
+        }
+        let _ = self.action_tx.send(IpcAction::SelectGuild { guild_id });
+    }
+
     pub fn set_user_voice_settings(&self, user_id: &str, volume: Option<u32>, mute: Option<bool>) {
         let mut args = serde_json::Map::new();
         args.insert("user_id".into(), json!(user_id));
@@ -693,8 +710,10 @@ impl DiscordClient {
         let persist = {
             let mut st = self.state.write().unwrap();
             st.server_unreads.insert(guild_id.to_string(), 0);
+            st.server_unread_channels.insert(guild_id.to_string(), 0);
             ServerStatsPersist {
                 unreads: st.server_unreads.clone(),
+                unread_channels: st.server_unread_channels.clone(),
                 online: st.server_online.clone(),
             }
         };
@@ -777,6 +796,16 @@ impl DiscordClient {
             save_unread_notifications(&self.data_dir, &snapshot);
             let _ = self.notif_tx.send(DiscordNotification::NotificationsUpdated);
         }
+    }
+
+    pub fn has_cached_asset(&self, category: &str, key: &str) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        self.cache_dir
+            .join(category)
+            .join(format!("{key}.png"))
+            .is_file()
     }
 
     pub fn cached_guild_icon_path(&self, guild_id: &str) -> Option<PathBuf> {
@@ -865,15 +894,16 @@ impl DiscordClient {
         let dir = self.cache_dir.join(category);
         let dest = dir.join(format!("{key}.png"));
         let tmp = dir.join(format!("{key}.tmp.png"));
+        let fetch_url = normalize_discord_cdn_image_url(&url);
         let http = self.http.clone();
         let notif_tx = self.notif_tx.clone();
         let fetching = self.fetching_assets.clone();
         tokio::spawn(async move {
             let _ = fs::create_dir_all(&dir);
-            if let Ok(resp) = http.get(&url).send().await {
+            if let Ok(resp) = http.get(&fetch_url).send().await {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
-                        if !bytes.is_empty() {
+                        if !bytes.is_empty() && image::load_from_memory(&bytes).is_ok() {
                             if fs::write(&tmp, &bytes).is_ok() {
                                 let _ = fs::rename(&tmp, &dest);
                                 let _ = notif_tx.send(DiscordNotification::AssetReady);
@@ -1144,7 +1174,8 @@ impl DiscordClient {
                                                 "rpc.notifications.read",
                                                 "rpc.voice.read",
                                                 "rpc.voice.write",
-                                                "messages.read"
+                                                "messages.read",
+                                                "guilds"
                                             ]
                                         })),
                                         None,
@@ -1250,6 +1281,9 @@ impl DiscordClient {
                                     update_stats: true,
                                 },
                             ).await?;
+                        }
+                        Some(IpcAction::SelectGuild { .. }) => {
+                            // Official IPC navigates guilds via discord:///channels/{guild_id} in main.rs
                         }
                     }
                 }
@@ -1460,7 +1494,7 @@ impl DiscordClient {
                                             .get("icon_url")
                                             .and_then(|v| v.as_str())
                                             .filter(|s| !s.is_empty())
-                                            .map(|s| s.to_string())
+                                            .map(normalize_discord_cdn_image_url)
                                             .or_else(|| {
                                                 g.get("icon")
                                                     .and_then(|v| v.as_str())
@@ -1490,7 +1524,8 @@ impl DiscordClient {
                             if let Some(arr) = data.get("channels").and_then(|v| v.as_array()) {
                                 let mut channels = Vec::new();
                                 let mut voice_count: u32 = 0;
-                                let mut unread_sum: u32 = 0;
+                                let mut mention_sum: u32 = 0;
+                                let mut unread_ch_count: u32 = 0;
                                 for ch in arr {
                                     if let Some(id) = ch.get("id").and_then(|v| v.as_str()) {
                                         let name = ch
@@ -1508,27 +1543,36 @@ impl DiscordClient {
                                     if let Some(vs) = ch.get("voice_states").and_then(|v| v.as_array()) {
                                         voice_count += vs.len() as u32;
                                     }
-                                    let u = ch
-                                        .get("unread_count")
+                                    let mentions = ch
+                                        .get("mention_count")
                                         .and_then(|v| v.as_u64())
-                                        .or_else(|| ch.get("mention_count").and_then(|v| v.as_u64()))
-                                        .unwrap_or_else(|| {
-                                            if ch.get("unread").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                                1
-                                            } else {
-                                                0
-                                            }
-                                        }) as u32;
-                                    unread_sum += u;
+                                        .or_else(|| ch.get("unread_count").and_then(|v| v.as_u64()))
+                                        .unwrap_or(0) as u32;
+                                    if mentions > 0 {
+                                        mention_sum = mention_sum.saturating_add(mentions);
+                                    } else if ch.get("unread").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                        unread_ch_count = unread_ch_count.saturating_add(1);
+                                    }
                                 }
                                 channels.sort_by_key(|c| c.name.to_lowercase());
-                                {
+                                let stats_persist = {
                                     let mut st = self.state.write().unwrap();
                                     st.guild_channels.insert(guild_id.clone(), channels);
                                     if update_stats {
-                                        let prev = st.server_unreads.get(&guild_id).copied().unwrap_or(0);
-                                        st.server_unreads.insert(guild_id.clone(), unread_sum.max(prev));
+                                        st.server_unreads.insert(guild_id.clone(), mention_sum);
+                                        st.server_unread_channels
+                                            .insert(guild_id.clone(), unread_ch_count);
+                                        Some(ServerStatsPersist {
+                                            unreads: st.server_unreads.clone(),
+                                            unread_channels: st.server_unread_channels.clone(),
+                                            online: st.server_online.clone(),
+                                        })
+                                    } else {
+                                        None
                                     }
+                                };
+                                if let Some(persist) = stats_persist {
+                                    save_server_stats(&self.data_dir, &persist);
                                 }
                                 let _ = self.notif_tx.send(DiscordNotification::ListsChanged);
                                 if update_stats {
@@ -2094,7 +2138,7 @@ impl DiscordClient {
             .unwrap_or("Notification")
             .to_string();
 
-        let snapshot = {
+        let (snapshot, stats_persist) = {
             let mut st = self.state.write().unwrap();
             if let Some(existing) = st
                 .unread_notifications
@@ -2111,7 +2155,7 @@ impl DiscordClient {
                     UnreadNotification {
                         author_id: author_id.clone(),
                         channel_id: Some(channel_id),
-                        guild_id,
+                        guild_id: guild_id.clone(),
                         username,
                         avatar_hash: avatar_hash.clone(),
                         icon_url: icon_url.clone(),
@@ -2120,9 +2164,24 @@ impl DiscordClient {
                 );
                 st.unread_notifications.truncate(25);
             }
-            st.unread_notifications.clone()
+            let sp = if let Some(ref gid) = guild_id {
+                let entry = st.server_unreads.entry(gid.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+                Some(ServerStatsPersist {
+                    unreads: st.server_unreads.clone(),
+                    unread_channels: st.server_unread_channels.clone(),
+                    online: st.server_online.clone(),
+                })
+            } else {
+                None
+            };
+            (st.unread_notifications.clone(), sp)
         };
         save_unread_notifications(&self.data_dir, &snapshot);
+        if let Some(persist) = stats_persist {
+            save_server_stats(&self.data_dir, &persist);
+            let _ = self.notif_tx.send(DiscordNotification::ServerStatsChanged);
+        }
         self.cached_avatar_path(&author_id, avatar_hash.as_deref(), icon_url.as_deref());
         let _ = self.notif_tx.send(DiscordNotification::NotificationReceived);
     }
@@ -2133,21 +2192,6 @@ impl DiscordClient {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-
-        // Track guild unread counter if guild_id present
-        if let Some(ref gid) = guild_id {
-            let persist = {
-                let mut st = self.state.write().unwrap();
-                let entry = st.server_unreads.entry(gid.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                ServerStatsPersist {
-                    unreads: st.server_unreads.clone(),
-                    online: st.server_online.clone(),
-                }
-            };
-            save_server_stats(&self.data_dir, &persist);
-            let _ = self.notif_tx.send(DiscordNotification::ServerStatsChanged);
-        }
 
         let my_uid = self.state.read().unwrap().user.id.clone();
         let author = data.get("author").unwrap_or(&Value::Null);
@@ -2170,7 +2214,7 @@ impl DiscordClient {
             return;
         };
 
-        // Only treat as a notification if it's a DM (no guild_id) or explicitly mentions the current user
+        // Only treat as a notification/mention if it's a DM (no guild_id) or explicitly mentions the current user
         let is_dm = guild_id.is_none();
         let directly_mentioned = !my_uid.is_empty()
             && data
@@ -2180,6 +2224,24 @@ impl DiscordClient {
                     arr.iter()
                         .any(|m| m.get("id").and_then(|x| x.as_str()) == Some(my_uid.as_str()))
                 });
+
+        // Track guild mention counter ONLY when actually mentioned (never inflate on every guild message)
+        if let Some(ref gid) = guild_id {
+            if directly_mentioned {
+                let persist = {
+                    let mut st = self.state.write().unwrap();
+                    let entry = st.server_unreads.entry(gid.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    ServerStatsPersist {
+                        unreads: st.server_unreads.clone(),
+                        unread_channels: st.server_unread_channels.clone(),
+                        online: st.server_online.clone(),
+                    }
+                };
+                save_server_stats(&self.data_dir, &persist);
+                let _ = self.notif_tx.send(DiscordNotification::ServerStatsChanged);
+            }
+        }
         if !is_dm && !directly_mentioned {
             return;
         }
@@ -2235,6 +2297,8 @@ impl DiscordClient {
         let state = self.state.clone();
         let data_dir = self.data_dir.clone();
         let notif_tx = self.notif_tx.clone();
+        let access_token = self.config_snapshot().access_token.trim().to_string();
+        let last_me_fetch = self.last_me_guilds_fetch.clone();
         tokio::spawn(async move {
             let mut active_users: u32 = 0;
             let url = format!("https://discord.com/api/v10/guilds/{guild_id}/widget.json");
@@ -2254,16 +2318,65 @@ impl DiscordClient {
                     }
                 }
             }
+            // Fallback for non-widget servers (e.g., 403 Widget Disabled): batch-hydrate
+            // approximate_presence_count for ALL joined guilds at most once per 60s.
+            let mut batch_online_updates: Vec<(String, u32)> = Vec::new();
+            if active_users == 0 && !access_token.is_empty() {
+                let should_fetch = {
+                    let mut guard = last_me_fetch.lock().unwrap();
+                    let ready = guard
+                        .map(|t| t.elapsed() >= Duration::from_secs(60))
+                        .unwrap_or(true);
+                    if ready {
+                        *guard = Some(Instant::now());
+                    }
+                    ready
+                };
+                if should_fetch {
+                    if let Ok(resp) = http
+                        .get("https://discord.com/api/v10/users/@me/guilds?with_counts=true")
+                        .bearer_auth(&access_token)
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                                for g in &arr {
+                                    let Some(id) = g.get("id").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    if let Some(cnt) = g
+                                        .get("approximate_presence_count")
+                                        .and_then(|v| v.as_u64())
+                                    {
+                                        let c = cnt as u32;
+                                        if id == guild_id {
+                                            active_users = c;
+                                        }
+                                        batch_online_updates.push((id.to_string(), c));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if active_users == 0 && voice_fallback > 0 {
                 active_users = voice_fallback;
             }
             let persist = {
                 let mut st = state.write().unwrap();
+                for (gid, cnt) in batch_online_updates {
+                    if cnt > 0 || !st.server_online.contains_key(&gid) {
+                        st.server_online.insert(gid, cnt);
+                    }
+                }
                 if active_users > 0 || !st.server_online.contains_key(&guild_id) {
                     st.server_online.insert(guild_id, active_users);
                 }
                 ServerStatsPersist {
                     unreads: st.server_unreads.clone(),
+                    unread_channels: st.server_unread_channels.clone(),
                     online: st.server_online.clone(),
                 }
             };
@@ -2498,6 +2611,31 @@ fn extract_soundboard_sounds(data: &Value) -> Vec<SoundboardSound> {
     }
     sounds.sort_by_key(|s| s.name.to_lowercase());
     sounds
+}
+
+/// Rewrites `.webp` / `.gif` Discord CDN image URLs to `.png` (preserving query parameters)
+/// so both static and animated (`a_...`) server icons, avatars, and emojis always return a
+/// clean static PNG frame that decodes reliably on every platform.
+pub fn normalize_discord_cdn_image_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if !trimmed.contains("cdn.discordapp.com/") && !trimmed.contains("media.discordapp.net/") {
+        return trimmed.to_string();
+    }
+    let (base, query) = match trimmed.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (trimmed, None),
+    };
+    let rewritten = if let Some(stem) = base.strip_suffix(".webp") {
+        format!("{stem}.png")
+    } else if let Some(stem) = base.strip_suffix(".gif") {
+        format!("{stem}.png")
+    } else {
+        base.to_string()
+    };
+    match query {
+        Some(q) => format!("{rewritten}?{q}"),
+        None => rewritten,
+    }
 }
 
 pub fn unicode_emoji_to_twemoji_url(emoji_text: &str) -> Option<String> {
