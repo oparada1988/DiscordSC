@@ -2307,27 +2307,12 @@ impl DiscordClient {
         let last_me_fetch = self.last_me_guilds_fetch.clone();
         tokio::spawn(async move {
             let mut active_users: u32 = 0;
-            let url = format!("https://discord.com/api/v10/guilds/{guild_id}/widget.json");
-            if let Ok(resp) = http.get(&url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        let p_cnt = val
-                            .get("presence_count")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32;
-                        let m_cnt = val
-                            .get("members")
-                            .and_then(|v| v.as_array())
-                            .map(|a| a.len() as u32)
-                            .unwrap_or(0);
-                        active_users = p_cnt.max(m_cnt);
-                    }
-                }
-            }
-            // Fallback for non-widget servers (e.g., 403 Widget Disabled): batch-hydrate
-            // approximate_presence_count for ALL joined guilds at most once per 60s.
             let mut batch_online_updates: Vec<(String, u32)> = Vec::new();
-            if active_users == 0 && !access_token.is_empty() {
+
+            if !access_token.is_empty() {
+                // Prefer a single batched OAuth call for ALL joined guilds (at most once per 60s)
+                // instead of bursting /guilds/{id}/widget.json per guild, which triggers Cloudflare
+                // 429 (Error 1015) on servers with Server Widget disabled.
                 let should_fetch = {
                     let mut guard = last_me_fetch.lock().unwrap();
                     let ready = guard
@@ -2339,13 +2324,13 @@ impl DiscordClient {
                     ready
                 };
                 if should_fetch {
-                    if let Ok(resp) = http
+                    match http
                         .get("https://discord.com/api/v10/users/@me/guilds?with_counts=true")
                         .bearer_auth(&access_token)
                         .send()
                         .await
                     {
-                        if resp.status().is_success() {
+                        Ok(resp) if resp.status().is_success() => {
                             if let Ok(arr) = resp.json::<Vec<Value>>().await {
                                 for g in &arr {
                                     let Some(id) = g.get("id").and_then(|v| v.as_str()) else {
@@ -2364,30 +2349,73 @@ impl DiscordClient {
                                 }
                             }
                         }
+                        Ok(resp) => {
+                            eprintln!(
+                                "[ballista-discord] /users/@me/guilds?with_counts=true returned HTTP {}",
+                                resp.status()
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[ballista-discord] /users/@me/guilds?with_counts=true error: {e}"
+                            );
+                        }
+                    }
+                }
+            } else {
+                // No OAuth token available: fall back to public Server Widget endpoint.
+                let url = format!("https://discord.com/api/v10/guilds/{guild_id}/widget.json");
+                if let Ok(resp) = http.get(&url).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            let p_cnt = val
+                                .get("presence_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as u32;
+                            let m_cnt = val
+                                .get("members")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len() as u32)
+                                .unwrap_or(0);
+                            active_users = p_cnt.max(m_cnt);
+                        }
                     }
                 }
             }
+
             if active_users == 0 && voice_fallback > 0 {
                 active_users = voice_fallback;
             }
+
             let persist = {
                 let mut st = state.write().unwrap();
+                let mut changed = false;
                 for (gid, cnt) in batch_online_updates {
                     if cnt > 0 || !st.server_online.contains_key(&gid) {
-                        st.server_online.insert(gid, cnt);
+                        if st.server_online.insert(gid, cnt) != Some(cnt) {
+                            changed = true;
+                        }
                     }
                 }
                 if active_users > 0 || !st.server_online.contains_key(&guild_id) {
-                    st.server_online.insert(guild_id, active_users);
+                    if st.server_online.insert(guild_id, active_users) != Some(active_users) {
+                        changed = true;
+                    }
                 }
-                ServerStatsPersist {
-                    unreads: st.server_unreads.clone(),
-                    unread_channels: st.server_unread_channels.clone(),
-                    online: st.server_online.clone(),
+                if changed {
+                    Some(ServerStatsPersist {
+                        unreads: st.server_unreads.clone(),
+                        unread_channels: st.server_unread_channels.clone(),
+                        online: st.server_online.clone(),
+                    })
+                } else {
+                    None
                 }
             };
-            save_server_stats(&data_dir, &persist);
-            let _ = notif_tx.send(DiscordNotification::ServerStatsChanged);
+            if let Some(persist) = persist {
+                save_server_stats(&data_dir, &persist);
+                let _ = notif_tx.send(DiscordNotification::ServerStatsChanged);
+            }
         });
     }
 
