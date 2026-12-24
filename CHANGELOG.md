@@ -1,3 +1,10 @@
+# Ballista-Discord Version 2.2.2 Changelog
+
+### Official Discord IPC Re-Authorize Fix
+* **Clean Re-Authorization**: Clicking **Re-Authorize** while already authenticated now opens a fresh unauthenticated IPC session before sending `AUTHORIZE`, fixing Discord's `"Already authenticated"` rejection so users can cleanly grant updated OAuth scopes (including `guilds`).
+
+---
+
 # Ballista-Discord Version 2.2.1 Changelog
 
 ### Server Status & Vesktop Reliability Fixes

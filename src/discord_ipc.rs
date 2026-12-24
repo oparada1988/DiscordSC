@@ -1212,6 +1212,12 @@ impl DiscordClient {
                                         "Please enter both Client ID and Client Secret first.".into(),
                                     )),
                                 });
+                            } else if self.state.read().unwrap().authenticated {
+                                // Discord IPC rejects AUTHORIZE on an already-authenticated socket
+                                // with "Already authenticated" — drop & reconnect with a fresh IPC
+                                // session and trigger AUTHORIZE immediately on READY.
+                                *pending_manual_auth = true;
+                                return Ok(());
                             } else {
                                 let _ = internal_tx.send(InternalIpcMsg::RunAuthorize { manual: true });
                             }
