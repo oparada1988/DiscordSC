@@ -4,6 +4,7 @@ mod icons;
 mod protocol;
 mod render;
 mod third_party_bridge;
+mod uinput_hotkey;
 
 use discord_ipc::{
     load_config, save_config, CallParticipant, ClientMode, DiscordClient, DiscordNotification,
@@ -482,8 +483,13 @@ impl PluginState {
                 rows.push(r0);
 
                 let mut r1 = BridgeConfigRow::new(1, "ActionRow", "Client Compatibility");
-                r1.subtitle = "Full native control on Vesktop / Equibop / Legcord / ArmCord (DevTools Bridge or BallistaRPC). Official Discord restricts screen share RPC writes to partner apps (live status still syncs).".into();
+                r1.subtitle = "Full native control on Vesktop / Equibop / Legcord / ArmCord (DevTools Bridge or BallistaRPC). Official Discord restricts screen share RPC writes to partner apps — use the Official Discord Hotkey below to bind this key in Discord → Settings → Keybinds.".into();
                 rows.push(r1);
+
+                let mut r2 = BridgeConfigRow::new(2, "EntryRow", "Official Discord Hotkey");
+                r2.text = inst.get_str("hotkey", "Ctrl+Alt+Shift+F9");
+                r2.subtitle = "In Official Discord mode, pressing this key emits this hotkey via Linux uinput. Open Discord → Settings → Keybinds → Add a Keybind, click Record Keybind, and press this Stream Deck key to bind it. Leave empty to use RPC.".into();
+                rows.push(r2);
             }
 
             "SoundboardAction" => {
@@ -1731,6 +1737,24 @@ impl PluginState {
             }
 
             "ScreenShareAction" if is_down => {
+                if self.discord.config_snapshot().client_mode == ClientMode::OfficialIpc {
+                    let hotkey = self
+                        .slots
+                        .get(slot)
+                        .map(|m| m.get_str("hotkey", "Ctrl+Alt+Shift+F9"))
+                        .unwrap_or_else(|| "Ctrl+Alt+Shift+F9".into());
+                    if !hotkey.trim().is_empty() {
+                        uinput_hotkey::fire_hotkey_async(hotkey);
+                        if let Some(m) = self.slots.get_mut(slot) {
+                            m.trigger_effect(
+                                AnimKind::Flash,
+                                if st.screen_sharing { DISCORD_BLURPLE } else { DISCORD_GREEN },
+                            );
+                        }
+                        self.render_and_emit_slot(slot, emitter, false);
+                        return;
+                    }
+                }
                 if !st.is_online() {
                     return;
                 }
@@ -2243,6 +2267,14 @@ impl PluginState {
                 if idx == 0 {
                     if let Some(act) = cmd.active {
                         inst.settings.insert("mute_on_connect".into(), json!(act));
+                    }
+                }
+            }
+
+            "ScreenShareAction" => {
+                if idx == 2 {
+                    if let Some(ref txt) = cmd.text {
+                        inst.settings.insert("hotkey".into(), json!(txt.trim()));
                     }
                 }
             }
